@@ -27,8 +27,8 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 ## Current status and plan
 
 - M0 (done): workspace scaffold, locked arithmetic spec, overflow tests, and cross-review harness (`gate0`).
-- M1 (next): `gpt2-model` pure-Rust `safetensors` loader, `BFP24 + BF16` forward pass, and fidelity check against stock PyTorch FP32 (`gate1`).
-- M2: Goldilocks / `Fp3`, MLEs, and Thaler MatMul sumcheck (`gate2`).
+- M1 (done): pure-Rust `safetensors` loader, bit-exact `BFP24 + BF16` GPT-2 engine with pure-integer piecewise polynomials, 512+512 bit-exact KV-cache vs teacher-forced verification, PyTorch FP32/BF16 oracle check (97.92% teacher-forced top-1 agreement, matching stock `torch.bfloat16`), and `gate1` audit fixes.
+- M2 (next): Goldilocks / `Fp3`, MLEs, and Thaler MatMul sumcheck (`gate2`).
 - M3: bit-packed traces, degree-3 piecewise polynomials, LayerNorm, and tie-broken `argmax` (`gate3`).
 - M4: `p3-whir` (`BLAKE3`) commitments and labeled Fiat-Shamir transcript (`gate4`).
 - M5: full 12-layer GPT-2 CPU prover + standalone `verifier-cli` + all 16 red-team edge tests (`gate5`).
@@ -39,8 +39,8 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-python3 scripts/cross_review.py gate0 --dry-run
+cargo test --workspace --release
+python3 scripts/cross_review.py gate1 --dry-run
 ```
 
 ## License

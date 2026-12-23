@@ -1,6 +1,6 @@
-# Security Statement (Draft - M0)
+# Security Statement (Draft - M1)
 
-Right now this repo is still at M0 (spec and workspace scaffold). None of the prover or verifier crypto is implemented yet. Everything marked `[TARGET]` below is what I'm aiming for, and I'll only treat it as real once the code, cheating-prover tests, `scripts/soundness_calc.py`, and gate audits actually pass.
+Right now this repo is at M1 (`crates/gpt2-model` implements and checks the exact `BFP24 + BF16` GPT-2 arithmetic against stock PyTorch FP32/BF16). None of the prover or verifier crypto is implemented yet, and `verifier-cli` exits non-zero (`2`) until real proof verification lands in M5. Everything marked `[TARGET]` below is what I'm aiming for, and I'll only treat it as real once the code, cheating-prover tests, `scripts/soundness_calc.py`, and gate audits actually pass.
 
 ## What `verify` is supposed to prove `[TARGET]`
 
