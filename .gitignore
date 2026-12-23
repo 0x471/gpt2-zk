@@ -1,0 +1,8 @@
+/target
+/reviews
+/models
+*.bin
+*.safetensors
+__pycache__/
+*.pyc
+.DS_Store

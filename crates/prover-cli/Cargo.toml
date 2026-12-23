@@ -1,0 +1,12 @@
+[package]
+name = "prover-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpt2-model = { path = "../gpt2-model" }
+field-iop = { path = "../field-iop" }
+
+[lints]
+workspace = true
