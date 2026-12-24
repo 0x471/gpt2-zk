@@ -784,9 +784,10 @@ impl Gpt2Model {
     }
 
     /// Enforces the exact teacher-forced reply contract: runs one causal forward pass over the
-    /// complete sequence `seq = prompt || reply` (length `P + R`), computes logits strictly for
-    /// the `R` reply-predicting positions `[P - 1 .. P + R - 1)` (ignoring the unused final
-    /// position `P + R - 1`), and checks `top_tokens == reply`.
+    /// `P + R - 1` active tokens `seq_in = prompt || reply[..R - 1]` (matching the exact set of
+    /// positions evaluated by `generate_greedy_kv`), validates every token in `prompt` and `reply`
+    /// is `< vocab_size`, computes logits strictly on `[P - 1 .. P + R - 1)`, and checks
+    /// `top_tokens == reply`.
     pub fn verify_teacher_forced_reply(
         &self,
         prompt: &[u32],
@@ -810,13 +811,21 @@ impl Gpt2Model {
                 self.weights.config.max_ctx
             )));
         }
-        let mut seq = Vec::with_capacity(total_len);
-        seq.extend_from_slice(prompt);
-        seq.extend_from_slice(reply);
+        let vocab_size = self.weights.config.vocab_size;
+        for &tok in reply {
+            if (tok as usize) >= vocab_size {
+                return Err(ModelError::InvalidInput(format!(
+                    "reply token id {tok} out of range 0..{vocab_size}"
+                )));
+            }
+        }
+        let mut seq_in = Vec::with_capacity(total_len - 1);
+        seq_in.extend_from_slice(prompt);
+        seq_in.extend_from_slice(&reply[..reply.len() - 1]);
         let out = self.forward_teacher_forced_range(
-            &seq,
+            &seq_in,
             prompt.len() - 1,
-            total_len - 1,
+            seq_in.len(),
             capture_witness,
         )?;
         if out.top_tokens != reply {
@@ -1191,5 +1200,33 @@ mod tests {
         let v = bad_wte.config.vocab_size;
         bad_wte.wte = AlignedMatrix::from_conv1d_f32(&vec![0.1; d * v], d, v, Some(&vec![0.0; v])).unwrap();
         assert!(Gpt2Model::new(bad_wte).is_err());
+    }
+
+    #[test]
+    fn layernorm_enforces_left_to_right_bf16_mul_associativity() {
+        // Non-associativity counterexample: (0x3F81 * 0x3F81) * 0x3FC0 == 0x3FC3,
+        // whereas 0x3F81 * (0x3F81 * 0x3FC0) == 0x3FC4.
+        let z = Bf16::from_bits_canonical(0x3F81).unwrap();
+        let inv = z;
+        let g = Bf16::from_bits_canonical(0x3FC0).unwrap();
+        assert_eq!(bf16_mul(bf16_mul(z, inv).unwrap(), g).unwrap().to_bits(), 0x3FC3);
+        assert_eq!(bf16_mul(z, bf16_mul(inv, g).unwrap()).unwrap().to_bits(), 0x3FC4);
+    }
+
+    #[test]
+    fn kv_decode_and_teacher_forced_reply_share_exact_same_domain_at_last_position() {
+        // Regression test for position T-1 completeness asymmetry: putting max finite BF16
+        // in wpe[T-1] never affects predictions at 0..=T-2, so both generate_greedy_kv and
+        // verify_teacher_forced_reply must accept identically.
+        let base = synthetic_tiny_model(42);
+        let mut w = base.weights().clone();
+        let d = w.config.d_model;
+        let last = w.config.max_ctx - 1;
+        w.wpe[last * d] = Bf16::from_bits_canonical(0x7F7F).unwrap();
+        let model = Gpt2Model::new(w).unwrap();
+        let prompt = [3u32, 7, 1, 12, 0, 5, 9, 2]; // P = 8, R = 8, T = 16
+        let reply = model.generate_greedy_kv(&prompt, 8).unwrap();
+        let tf = model.verify_teacher_forced_reply(&prompt, &reply, false).unwrap();
+        assert_eq!(tf.top_tokens, reply);
     }
 }

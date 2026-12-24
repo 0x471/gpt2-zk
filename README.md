@@ -16,7 +16,7 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 
 ## Repo layout
 
-- `docs/spec.md` has the exact `BFP24` / `BF16` arithmetic rules, Goldilocks overflow bounds, GPT-2 tensor quirks, and the 16 binding edges we check.
+- `docs/spec.md` has the exact `BFP24` / `BF16` arithmetic rules, Goldilocks overflow bounds, GPT-2 tensor quirks, and the binding edge registry (`E00`-`E17`).
 - `docs/statement.md` lays out what the verifier guarantees, what is still unimplemented, and what stays visible.
 - `crates/gpt2-model` holds the bit-exact `BFP24 + BF16` GPT-2 model, `safetensors` loader, and witness extractor.
 - `crates/field-iop` holds Goldilocks / `Fp3`, masked sumcheck, bit-level traces, and `p3-whir`.
@@ -31,7 +31,7 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 - M2 (next): Goldilocks / `Fp3`, MLEs, and Thaler MatMul sumcheck (`gate2`).
 - M3: bit-packed traces, degree-3 piecewise polynomials, LayerNorm, and tie-broken `argmax` (`gate3`).
 - M4: `p3-whir` (`BLAKE3`) commitments and labeled Fiat-Shamir transcript (`gate4`).
-- M5: full 12-layer GPT-2 CPU prover + standalone `verifier-cli` + all 16 red-team edge tests (`gate5`).
+- M5: full 12-layer GPT-2 CPU prover + standalone `verifier-cli` + red-team edge tests covering `E00`-`E17` (`gate5`).
 - M6: `HidingWhirPcs` + masked sumcheck ZK blinding, simulator test, and `soundness_calc.py` (`gate6`).
 - M7: CUDA kernels for BLAKE3 Merkle, NTT, MLE sumcheck, and matmul folding (`gate7`).
 

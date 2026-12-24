@@ -161,10 +161,10 @@ def main() -> int:
             print(f"FAIL [{name}]: expected {args.n_reply} generated tokens, got {len(rs_reply)}")
             return 1
 
-        # Verify Rust full-sequence teacher-forced pass (prompt || reply, exact range [P-1 .. P+R-1))
+        # Verify Rust teacher-forced pass over the exact P + R - 1 active tokens (prompt || reply[:-1])
         # matches Rust KV-cache decode BIT-FOR-BIT on both token IDs and raw BF16 winning logits.
         full_rs = prompt + rs_reply
-        csv_tf = ",".join(str(x) for x in full_rs)
+        csv_tf = ",".join(str(x) for x in full_rs[:-1])
         rs_tf_out = run_rust_cli(
             args.prover_cli,
             [
@@ -172,7 +172,6 @@ def main() -> int:
                 str(args.model_safetensors),
                 csv_tf,
                 str(len(prompt) - 1),
-                str(len(full_rs) - 1),
             ],
         )
         rs_tf_top = [int(x) for x in rs_tf_out["top"].split(",")]

@@ -29,6 +29,7 @@ GATES: dict[str, list[str]] = {
     ],
     "gate1": [
         "docs/spec.md",
+        "docs/statement.md",
         "crates/gpt2-model/src/**/*.rs",
         "oracles/m1_*.py",
     ],
