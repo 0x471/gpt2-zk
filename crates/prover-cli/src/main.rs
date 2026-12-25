@@ -5,14 +5,35 @@ use std::process;
 use std::time::Instant;
 
 use field_iop::{
-    BatchedMatMulCommitments, BatchedMatMulProof, Blake3Transcript, Fp, Fp3, GOLDILOCKS_MODULUS,
-    MatMulCommitments, MatMulProof, MatMulSpec, MatrixFp, MleFp, MleFp3, SparseLookupCommitments,
-    SparseLookupOracles, SparseLookupProof, SparseLookupSpec, SumcheckProof, Transcript,
-    build_wte_lookup_outputs, matmul_fp, prove_batched_matmul, prove_matmul,
-    prove_sparse_wte_lookup, prove_sumcheck_general, verify_batched_matmul_against_matrices,
-    verify_matmul_against_matrices, verify_sparse_wte_lookup_against_oracles,
+    ArgmaxProof, ArgmaxSpec, ArgmaxWitness, BatchedMatMulCommitments, BatchedMatMulProof,
+    Blake3Transcript, CausalSoftmaxSpec, CircuitAuxWitness, CircuitProof, CircuitSpec, ColScope,
+    DualDomainAuxWitness, DualDomainProof, DualDomainSpec, Fp, Fp3, GOLDILOCKS_MODULUS,
+    LayerNormSpec, LogUpProof, LogUpTable, LogUpWitness, MAX_ROUND_RNE_BOUND, MatMulCommitments,
+    MatMulProof, MatMulSpec, MatrixFp, MleFp, MleFp3, PolyExpr, PubColSpec, RoundRneSpec,
+    RowAlignmentSpec, SparseLookupCommitments, SparseLookupOracles, SparseLookupProof,
+    SparseLookupSpec, SumcheckProof, Transcript, UnaryOpSpec, VarRef, ZeroCheckProof,
+    argmax_below_eval, bf16_add_bits, bf16_align_to_mu, bf16_mul_bits, bf16_ord_key,
+    build_argmax_circuit, build_bf16_add_circuit, build_bf16_mul_circuit,
+    build_causal_softmax_circuit, build_exp_nonpos_circuit, build_gelu_new_circuit,
+    build_layernorm_circuit, build_recip_circuit, build_round_rne_circuit,
+    build_row_alignment_circuit, build_rsqrt_circuit, build_v_q20_circuit,
+    build_wte_lookup_outputs, causal_indicator_eval, eval_exp_nonpos_bf16_bits,
+    eval_gelu_new_bf16_bits, eval_layernorm_row_bits, eval_recip_bf16_bits, eval_rsqrt_bf16_bits,
+    eval_strict_lowest_argmax, matmul_fp, prefix_lt_eval, prove_argmax, prove_batched_matmul,
+    prove_bf16_add, prove_bf16_mul, prove_causal_softmax, prove_exp_nonpos, prove_gelu_new,
+    prove_layernorm, prove_matmul, prove_recip, prove_round_rne, prove_row_alignment, prove_rsqrt,
+    prove_sparse_wte_lookup, prove_sumcheck_general, prove_v_q20, verify_argmax,
+    verify_argmax_against_witnesses, verify_batched_matmul_against_matrices,
+    verify_causal_softmax_against_witnesses, verify_gelu_new_against_witnesses,
+    verify_layernorm_against_witnesses, verify_matmul_against_matrices,
+    verify_sparse_wte_lookup_against_oracles, verify_v_q20_against_witnesses,
 };
-use gpt2_model::{Gpt2Config, Gpt2Model, Gpt2Weights, align_bf16_row};
+use gpt2_model::bf16::{align_bf16_to_mu, round_scaled_i128_to_bf16};
+use gpt2_model::poly::{exp_nonpos_bf16, gelu_new_bf16, recip_bf16, rsqrt_bf16};
+use gpt2_model::{
+    Bf16, Gpt2Config, Gpt2Model, Gpt2Weights, LayerNormWeights, align_bf16_row, argmax_bf16,
+    bf16_add, bf16_mul, layernorm_row,
+};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -26,6 +47,8 @@ fn main() {
         println!("       prover-cli teacher-forced <model.safetensors> <comma_separated_seq_ids> <logit_start> [logit_end]");
         println!("       prover-cli m2-oracle-dump");
         println!("       prover-cli m2-gpt2-check <model.safetensors>");
+        println!("       prover-cli m3-oracle-dump");
+        println!("       prover-cli m3-gpt2-check <model.safetensors>");
         return;
     }
 
@@ -34,6 +57,8 @@ fn main() {
         "teacher-forced" => cmd_teacher_forced(&args[2..]),
         "m2-oracle-dump" => cmd_m2_oracle_dump(),
         "m2-gpt2-check" => cmd_m2_gpt2_check(&args[2..]),
+        "m3-oracle-dump" => cmd_m3_oracle_dump(),
+        "m3-gpt2-check" => cmd_m3_gpt2_check(&args[2..]),
         other => Err(format!("unknown subcommand: {other}")),
     };
     if let Err(err) = res {
@@ -831,6 +856,1078 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!(
         "[E14] GPT-2 tied lm_head (64x768 * 50257x768^T reusing E01 W_emb, 10 rounds): prove={e14_prove_ms:.1} ms, verify_iop={e14_verify_iop_ms:.2} ms, oracle_check=OK"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// M3 JSON serializers, exhaustive M1<->M3 parity check, oracle dump, GPT-2 check
+// ============================================================================
+
+fn json_u16_slice(xs: &[u16]) -> String {
+    let items: Vec<String> = xs.iter().map(ToString::to_string).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_i64_slice(xs: &[i64]) -> String {
+    let items: Vec<String> = xs.iter().map(ToString::to_string).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_u32_slice(xs: &[u32]) -> String {
+    let items: Vec<String> = xs.iter().map(ToString::to_string).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_bytes_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2 + 2);
+    s.push('"');
+    for &b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s.push('"');
+    s
+}
+
+fn json_scope(sc: ColScope) -> &'static str {
+    match sc {
+        ColScope::Full => "\"full\"",
+        ColScope::High => "\"high\"",
+        ColScope::Low => "\"low\"",
+    }
+}
+
+fn json_pub_col(p: &PubColSpec) -> String {
+    match p {
+        PubColSpec::One => "{\"kind\":\"one\"}".into(),
+        PubColSpec::RowRange { lo, hi } => format!("{{\"kind\":\"row_range\",\"lo\":{lo},\"hi\":{hi}}}"),
+        PubColSpec::ColRange { lo, hi } => format!("{{\"kind\":\"col_range\",\"lo\":{lo},\"hi\":{hi}}}"),
+        PubColSpec::ActiveRect {
+            row_lo,
+            row_hi,
+            col_lo,
+            col_hi,
+        } => format!(
+            "{{\"kind\":\"active_rect\",\"row_lo\":{row_lo},\"row_hi\":{row_hi},\"col_lo\":{col_lo},\"col_hi\":{col_hi}}}"
+        ),
+        PubColSpec::CausalTriangle { active_len } => {
+            format!("{{\"kind\":\"causal_triangle\",\"active_len\":{active_len}}}")
+        }
+        PubColSpec::ArgmaxBelow { row_offset, y_star } => format!(
+            "{{\"kind\":\"argmax_below\",\"row_offset\":{row_offset},\"y_star\":{}}}",
+            json_u32_slice(y_star)
+        ),
+        PubColSpec::ExplicitTableCol(mle) => {
+            format!("{{\"kind\":\"explicit\",\"evals\":{}}}", json_fp_slice(mle.evals()))
+        }
+    }
+}
+
+fn json_poly_expr(expr: &PolyExpr) -> String {
+    let terms: Vec<String> = expr
+        .terms
+        .iter()
+        .map(|m| {
+            let vars: Vec<String> = m
+                .vars
+                .iter()
+                .map(|v| match v {
+                    VarRef::FpCol(i) => format!("[\"fp\",{i}]"),
+                    VarRef::Fp3Col(i) => format!("[\"fp3\",{i}]"),
+                    VarRef::PubCol(i) => format!("[\"pub\",{i}]"),
+                })
+                .collect();
+            format!("{{\"c\":{},\"v\":[{}]}}", json_fp3(m.coeff), vars.join(","))
+        })
+        .collect();
+    format!("[{}]", terms.join(","))
+}
+
+fn json_logup_table(t: &LogUpTable) -> String {
+    let cols: Vec<String> = t.cols.iter().map(|c| json_fp_slice(c.evals())).collect();
+    format!(
+        "{{\"name\":\"{}\",\"table_vars\":{},\"width\":{},\"cols\":[{}]}}",
+        t.name,
+        t.table_vars,
+        t.width,
+        cols.join(",")
+    )
+}
+
+fn json_circuit_spec(cs: &CircuitSpec) -> String {
+    let scopes: Vec<&str> = cs.col_scopes.iter().copied().map(json_scope).collect();
+    let pubs: Vec<String> = cs.pub_cols.iter().map(json_pub_col).collect();
+    let cons: Vec<String> = cs.constraints.iter().map(json_poly_expr).collect();
+    let tables: Vec<String> = cs.tables.iter().map(json_logup_table).collect();
+    let lookups: Vec<String> = cs
+        .lookups
+        .iter()
+        .map(|q| {
+            let cids: Vec<String> = q.cols.iter().map(|c| c.0.to_string()).collect();
+            let mask = match &q.active_mask {
+                Some(m) => json_pub_col(m),
+                None => "null".into(),
+            };
+            format!(
+                "{{\"table\":{},\"cols\":[{}],\"mask\":{mask}}}",
+                q.table.0,
+                cids.join(",")
+            )
+        })
+        .collect();
+    format!(
+        "{{\"low_vars\":{},\"high_vars\":{},\"col_scopes\":[{}],\"pub_cols\":[{}],\"constraints\":[{}],\"tables\":[{}],\"lookups\":[{}]}}",
+        cs.low_vars,
+        cs.high_vars,
+        scopes.join(","),
+        pubs.join(","),
+        cons.join(","),
+        tables.join(","),
+        lookups.join(",")
+    )
+}
+
+fn json_zc_proof(p: &ZeroCheckProof) -> String {
+    let fp3s: Vec<String> = p
+        .fp3_limb_evals
+        .iter()
+        .map(|limbs| format!("[{},{},{}]", json_fp3(limbs[0]), json_fp3(limbs[1]), json_fp3(limbs[2])))
+        .collect();
+    format!(
+        "{{\"round_polys\":{},\"fp_evals\":{},\"fp3_limb_evals\":[{}]}}",
+        json_sumcheck(&p.sumcheck),
+        json_fp3_slice(&p.fp_evals),
+        fp3s.join(",")
+    )
+}
+
+fn json_logup_proof(p: &LogUpProof) -> String {
+    let hq_coms: Vec<String> = p
+        .helper_commitments
+        .h_q_limbs
+        .iter()
+        .map(|l| {
+            format!(
+                "[{},{},{}]",
+                json_bytes_hex(&l[0]),
+                json_bytes_hex(&l[1]),
+                json_bytes_hex(&l[2])
+            )
+        })
+        .collect();
+    let ht_com = format!(
+        "[{},{},{}]",
+        json_bytes_hex(&p.helper_commitments.h_t_limbs[0]),
+        json_bytes_hex(&p.helper_commitments.h_t_limbs[1]),
+        json_bytes_hex(&p.helper_commitments.h_t_limbs[2])
+    );
+    let hq_half: Vec<String> = p
+        .h_q_half_limbs
+        .iter()
+        .map(|l| format!("[{},{},{}]", json_fp3(l[0]), json_fp3(l[1]), json_fp3(l[2])))
+        .collect();
+    let ht_half = format!(
+        "[{},{},{}]",
+        json_fp3(p.h_t_half_limbs[0]),
+        json_fp3(p.h_t_half_limbs[1]),
+        json_fp3(p.h_t_half_limbs[2])
+    );
+    format!(
+        "{{\"h_q_coms\":[{}],\"h_t_com\":{ht_com},\"query_zc\":{},\"table_zc\":{},\"h_q_half\":[{}],\"h_t_half\":{ht_half}}}",
+        hq_coms.join(","),
+        json_zc_proof(&p.query_zc),
+        json_zc_proof(&p.table_zc),
+        hq_half.join(",")
+    )
+}
+
+fn json_logup_witness(w: &LogUpWitness) -> String {
+    let hq: Vec<String> = w
+        .h_q_limbs
+        .iter()
+        .map(|l| {
+            format!(
+                "[{},{},{}]",
+                json_fp_slice(l[0].evals()),
+                json_fp_slice(l[1].evals()),
+                json_fp_slice(l[2].evals())
+            )
+        })
+        .collect();
+    let ht = format!(
+        "[{},{},{}]",
+        json_fp_slice(w.h_t_limbs[0].evals()),
+        json_fp_slice(w.h_t_limbs[1].evals()),
+        json_fp_slice(w.h_t_limbs[2].evals())
+    );
+    format!(
+        "{{\"m\":{},\"h_q\":[{}],\"h_t\":{ht}}}",
+        json_fp_slice(w.multiplicity.evals()),
+        hq.join(",")
+    )
+}
+
+fn json_circuit_proof(p: &CircuitProof) -> String {
+    let mc: Vec<String> = p
+        .logup_mult_commitments
+        .iter()
+        .map(|c| json_bytes_hex(c))
+        .collect();
+    let lus: Vec<String> = p.logups.iter().map(json_logup_proof).collect();
+    format!(
+        "{{\"mult_coms\":[{}],\"zerocheck\":{},\"logups\":[{}]}}",
+        mc.join(","),
+        json_zc_proof(&p.zerocheck),
+        lus.join(",")
+    )
+}
+
+fn json_circuit_aux(a: &CircuitAuxWitness) -> String {
+    let lus: Vec<String> = a.logups.iter().map(json_logup_witness).collect();
+    format!("{{\"logups\":[{}]}}", lus.join(","))
+}
+
+fn json_mles(cols: &[MleFp]) -> String {
+    let items: Vec<String> = cols.iter().map(|c| json_fp_slice(c.evals())).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_dual_spec(d: &DualDomainSpec) -> String {
+    let col_json = match &d.col_circuit {
+        Some(c) => json_circuit_spec(c),
+        None => "null".into(),
+    };
+    let hw: Vec<String> = d
+        .high_wires
+        .iter()
+        .map(|w| format!("[{},{}]", w.cell_col.0, w.source_col.0))
+        .collect();
+    let lw: Vec<String> = d
+        .low_wires
+        .iter()
+        .map(|w| format!("[{},{}]", w.cell_col.0, w.source_col.0))
+        .collect();
+    let rs: Vec<String> = d
+        .row_sums
+        .iter()
+        .map(|r| {
+            let rc: Vec<String> = r
+                .rhs_row_cols
+                .iter()
+                .map(|(cid, c)| format!("[{},{}]", cid.0, c.as_canonical_u64()))
+                .collect();
+            let rp: Vec<String> = r
+                .rhs_row_pubs
+                .iter()
+                .map(|(p, c)| format!("[{},{}]", json_pub_col(p), c.as_canonical_u64()))
+                .collect();
+            format!(
+                "{{\"cell_col\":{},\"rhs_row_cols\":[{}],\"rhs_row_pubs\":[{}]}}",
+                r.cell_col.0,
+                rc.join(","),
+                rp.join(",")
+            )
+        })
+        .collect();
+    format!(
+        "{{\"row_circuit\":{},\"col_circuit\":{col_json},\"cell_circuit\":{},\"high_wires\":[{}],\"low_wires\":[{}],\"row_sums\":[{}]}}",
+        json_circuit_spec(&d.row_circuit),
+        json_circuit_spec(&d.cell_circuit),
+        hw.join(","),
+        lw.join(","),
+        rs.join(",")
+    )
+}
+
+fn json_dual_proof(p: &DualDomainProof) -> String {
+    let cp = match &p.col_proof {
+        Some(c) => json_circuit_proof(c),
+        None => "null".into(),
+    };
+    let rhs: Vec<String> = p
+        .row_sum_rhs_evals
+        .iter()
+        .map(|v| json_fp3_slice(v))
+        .collect();
+    format!(
+        "{{\"row_proof\":{},\"col_proof\":{cp},\"cell_proof\":{},\"rs_cell_half\":{},\"rs_rhs\":[{}]}}",
+        json_circuit_proof(&p.row_proof),
+        json_circuit_proof(&p.cell_proof),
+        json_fp3_slice(&p.row_sum_cell_half_evals),
+        rhs.join(",")
+    )
+}
+
+fn json_dual_aux(a: &DualDomainAuxWitness) -> String {
+    let ca = match &a.col_aux {
+        Some(c) => json_circuit_aux(c),
+        None => "null".into(),
+    };
+    format!(
+        "{{\"row_aux\":{},\"col_aux\":{ca},\"cell_aux\":{}}}",
+        json_circuit_aux(&a.row_aux),
+        json_circuit_aux(&a.cell_aux)
+    )
+}
+
+fn verify_m1_m3_exhaustive_bit_parity() -> Result<(), String> {
+    // Cross-check ALL 65,025 canonical BF16 values across field-iop and gpt2-model so the two
+    // decoupled crates can never drift by a single bit!
+    for bits in 0u16..=u16::MAX {
+        let Ok(bf) = Bf16::from_bits_canonical(bits) else {
+            continue;
+        };
+        if bf16_ord_key(bits) != bf.ord_key() {
+            return Err(format!("ord_key drift at 0x{bits:04X}"));
+        }
+        let g_iop = eval_gelu_new_bf16_bits(bits).map_err(|e| e.to_string())?;
+        let g_m1 = gelu_new_bf16(bf).map_err(|e| e.to_string())?.to_bits();
+        if g_iop != g_m1 {
+            return Err(format!("gelu_new drift at 0x{bits:04X}: {g_iop:#06X} vs {g_m1:#06X}"));
+        }
+        if !bf.is_zero() && bf.sign() == 0 {
+            let r_iop = eval_rsqrt_bf16_bits(bits).map_err(|e| e.to_string())?;
+            let r_m1 = rsqrt_bf16(bf).map_err(|e| e.to_string())?.to_bits();
+            if r_iop != r_m1 {
+                return Err(format!("rsqrt drift at 0x{bits:04X}"));
+            }
+            let q_iop = eval_recip_bf16_bits(bits).map_err(|e| e.to_string())?;
+            let q_m1 = recip_bf16(bf).map_err(|e| e.to_string())?.to_bits();
+            if q_iop != q_m1 {
+                return Err(format!("recip drift at 0x{bits:04X}"));
+            }
+        }
+        if bf.is_zero() || bf.sign() != 0 {
+            let e_iop = eval_exp_nonpos_bf16_bits(bits).map_err(|e| e.to_string())?;
+            let e_m1 = exp_nonpos_bf16(bf).map_err(|e| e.to_string())?.to_bits();
+            if e_iop != e_m1 {
+                return Err(format!("exp_nonpos drift at 0x{bits:04X}"));
+            }
+        }
+    }
+    // Cross-check bf16_add, bf16_mul, align_bf16_to_mu, layernorm_row, argmax_bf16.
+    let samples: [u16; 8] = [0x0000, 0x0080, 0x8080, 0x3F80, 0x3F81, 0xBF80, 0x453C, 0x3B80];
+    for &a in &samples {
+        let ba = Bf16::from_bits_canonical(a).unwrap();
+        for &b in &samples {
+            let bb = Bf16::from_bits_canonical(b).unwrap();
+            if bf16_add_bits(a, b).unwrap() != bf16_add(ba, bb).unwrap().to_bits() {
+                return Err(format!("bf16_add drift at {a:#06X}, {b:#06X}"));
+            }
+            if bf16_mul_bits(a, b).unwrap() != bf16_mul(ba, bb).unwrap().to_bits() {
+                return Err(format!("bf16_mul drift at {a:#06X}, {b:#06X}"));
+            }
+        }
+        let mu = ((a >> 7) & 0xFF) as u8;
+        for delta in [0u8, 1, 16, 17, 23, 24] {
+            if let Some(m) = mu.checked_add(delta)
+                && m <= 254
+                && bf16_align_to_mu(a, m) != align_bf16_to_mu(ba, m)
+            {
+                return Err(format!("align_bf16_to_mu drift at {a:#06X}, mu={m}"));
+            }
+        }
+    }
+    let ln_x: Vec<Bf16> = samples[..5]
+        .iter()
+        .map(|&b| Bf16::from_bits_canonical(b).unwrap())
+        .collect();
+    let ln_w = LayerNormWeights {
+        gamma: vec![Bf16::from_bits_canonical(0x3F81).unwrap(); 5],
+        beta: vec![Bf16::from_bits_canonical(0xBE40).unwrap(); 5],
+    };
+    let ln_m1: Vec<u16> = layernorm_row(&ln_x, &ln_w)
+        .unwrap()
+        .into_iter()
+        .map(Bf16::to_bits)
+        .collect();
+    let ln_iop = eval_layernorm_row_bits(&samples[..5], &[0x3F81; 5], &[0xBE40; 5]).unwrap();
+    if ln_m1 != ln_iop {
+        return Err("layernorm_row drift between M1 and M3".into());
+    }
+    let am_m1 = argmax_bf16(&ln_x);
+    let am_iop = eval_strict_lowest_argmax(&samples[..5]).unwrap();
+    if am_m1 != am_iop {
+        return Err("argmax drift between M1 and M3".into());
+    }
+    Ok(())
+}
+
+fn cmd_m3_oracle_dump() -> Result<(), String> {
+    verify_m1_m3_exhaustive_bit_parity()?;
+
+    // 1) Public indicator reference evals.
+    let r_row = [
+        Fp3::new(Fp::from_u64_reduce(7), Fp::from_u64_reduce(11), Fp::from_u64_reduce(13)),
+        Fp3::new(Fp::from_u64_reduce(17), Fp::from_u64_reduce(19), Fp::from_u64_reduce(23)),
+        Fp3::new(Fp::from_u64_reduce(29), Fp::from_u64_reduce(31), Fp::from_u64_reduce(37)),
+    ];
+    let r_col = [
+        Fp3::new(Fp::from_u64_reduce(41), Fp::from_u64_reduce(43), Fp::from_u64_reduce(47)),
+        Fp3::new(Fp::from_u64_reduce(53), Fp::from_u64_reduce(59), Fp::from_u64_reduce(61)),
+        Fp3::new(Fp::from_u64_reduce(67), Fp::from_u64_reduce(71), Fp::from_u64_reduce(73)),
+    ];
+    let pref5 = prefix_lt_eval(&r_row, 5).map_err(|e| e.to_string())?;
+    let causal5 = causal_indicator_eval(&r_row, &r_col, 5).map_err(|e| e.to_string())?;
+    let am_below = argmax_below_eval(&r_row, &r_col, 2, &[1, 5, 0, 7]).map_err(|e| e.to_string())?;
+
+    // 2) Standalone round_rne (B = 2^61 - 1, 8 edge cases).
+    let rr_spec = RoundRneSpec {
+        num_vars: 3,
+        active_len: 7,
+        bound: MAX_ROUND_RNE_BOUND,
+    };
+    let rr_vals: [i128; 7] = [
+        0,
+        257, // 128.5 tie-to-even -> 128
+        259, // 129.5 tie-to-even -> 130
+        511, // 255.5 carry -> 256
+        -511,
+        511, // FTZ at exp2 = -135
+        i128::from(MAX_ROUND_RNE_BOUND),
+    ];
+    let rr_exp2s: [i32; 7] = [0, -1, -1, -1, -1, -135, -36];
+    let rr_circ = build_round_rne_circuit(&rr_spec).map_err(|e| e.to_string())?;
+    let mut tr_rr = Blake3Transcript::new(b"oracle-m3-round-rne");
+    let (rr_proof, rr_cols, rr_aux, rr_out) =
+        prove_round_rne(&rr_spec, &rr_vals, &rr_exp2s, b"m3-rr", &mut tr_rr)
+            .map_err(|e| e.to_string())?;
+    let rr_post = tr_rr.squeeze_fp3(b"oracle_post");
+
+    // 3) bf16_add & bf16_mul.
+    let bin_spec = field_iop::Bf16BinOpSpec {
+        num_vars: 2,
+        active_len: 3,
+    };
+    let ba_vals: [u16; 3] = [0x3F80, 0x3F81, 0x453C];
+    let bb_vals: [u16; 3] = [0x3B80, 0x3B80, 0xC53C];
+    let add_circ = build_bf16_add_circuit(&bin_spec, false).map_err(|e| e.to_string())?;
+    let mut tr_add = Blake3Transcript::new(b"oracle-m3-add");
+    let (add_proof, add_cols, add_aux, add_out) =
+        prove_bf16_add(&bin_spec, &ba_vals, &bb_vals, false, b"m3-add", &mut tr_add)
+            .map_err(|e| e.to_string())?;
+    let add_post = tr_add.squeeze_fp3(b"oracle_post");
+
+    let mul_circ = build_bf16_mul_circuit(&bin_spec).map_err(|e| e.to_string())?;
+    let mut tr_mul = Blake3Transcript::new(b"oracle-m3-mul");
+    let (mul_proof, mul_cols, mul_aux, mul_out) =
+        prove_bf16_mul(&bin_spec, &ba_vals, &bb_vals, b"m3-mul", &mut tr_mul)
+            .map_err(|e| e.to_string())?;
+    let mul_post = tr_mul.squeeze_fp3(b"oracle_post");
+
+    // 4) 4 nonlinearities + v_q20 (compact 4-lane active_len = 3/4 each).
+    let u_spec = UnaryOpSpec {
+        num_vars: 2,
+        active_len: 4,
+    };
+    let pos_in: [u16; 4] = [0x3F80, 0x4000, 0x7E80, 0x3728];
+    let rsq_c = build_rsqrt_circuit(&u_spec).map_err(|e| e.to_string())?;
+    let mut tr_rsq = Blake3Transcript::new(b"oracle-m3-rsqrt");
+    let (rsq_p, rsq_cols, rsq_aux, rsq_out) =
+        prove_rsqrt(&u_spec, &pos_in, b"m3-rsq", &mut tr_rsq).map_err(|e| e.to_string())?;
+    let rsq_post = tr_rsq.squeeze_fp3(b"oracle_post");
+
+    let rec_c = build_recip_circuit(&u_spec).map_err(|e| e.to_string())?;
+    let mut tr_rec = Blake3Transcript::new(b"oracle-m3-recip");
+    let (rec_p, rec_cols, rec_aux, rec_out) =
+        prove_recip(&u_spec, &pos_in, b"m3-rec", &mut tr_rec).map_err(|e| e.to_string())?;
+    let rec_post = tr_rec.squeeze_fp3(b"oracle_post");
+
+    let exp_in: [u16; 4] = [0x0000, 0xBF80, 0xC2AF, 0xC2B0];
+    let exp_c = build_exp_nonpos_circuit(&u_spec).map_err(|e| e.to_string())?;
+    let mut tr_exp = Blake3Transcript::new(b"oracle-m3-exp");
+    let (exp_p, exp_cols, exp_aux, exp_out) =
+        prove_exp_nonpos(&u_spec, &exp_in, b"m3-exp", &mut tr_exp).map_err(|e| e.to_string())?;
+    let exp_post = tr_exp.squeeze_fp3(b"oracle_post");
+
+    let gelu_in: [u16; 4] = [0xC080, 0x4080, 0x3F80, 0x8100];
+    let gelu_c = build_gelu_new_circuit(&u_spec).map_err(|e| e.to_string())?;
+    let mut tr_gelu = Blake3Transcript::new(b"oracle-m3-gelu");
+    let (gelu_p, gelu_cols, gelu_aux, gelu_out) =
+        prove_gelu_new(&u_spec, &gelu_in, b"m3-gelu", &mut tr_gelu).map_err(|e| e.to_string())?;
+    let gelu_post = tr_gelu.squeeze_fp3(b"oracle_post");
+
+    let vq_in: [u16; 4] = [0x3500, 0x3580, 0x3F80, 0xC6FF];
+    let vq_c = build_v_q20_circuit(&u_spec).map_err(|e| e.to_string())?;
+    let mut tr_vq = Blake3Transcript::new(b"oracle-m3-vq20");
+    let (vq_p, vq_cols, vq_aux, vq_out) =
+        prove_v_q20(&u_spec, &vq_in, b"m3-vq", &mut tr_vq).map_err(|e| e.to_string())?;
+    let vq_post = tr_vq.squeeze_fp3(b"oracle_post");
+
+    // 5) Row alignment (row_offset = 1, 3 x 9 inside 4 x 16, exercising ALL delta = 0, 16, 17, 23, 24
+    //    positive and negative truncating right-shift boundaries at mu = 138!).
+    let ra_spec = RowAlignmentSpec {
+        row_offset: 1,
+        real_rows: 3,
+        real_cols: 9,
+        row_vars: 2,
+        col_vars: 4,
+        shared_unmasked_input: false,
+    };
+    let ra_in: Vec<u16> = vec![
+        0x453C, 0x3D7F, 0xBD7F, 0x3CFF, 0xBCFF, 0x39FF, 0xB9FF, 0x397F, 0xB97F,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0xBF80, 0x3F80, 0xC000, 0x3F81, 0x3B80, 0x0080, 0x8080, 0x0000, 0x3F80,
+    ];
+    let ra_c = build_row_alignment_circuit(&ra_spec).map_err(|e| e.to_string())?;
+    let mut tr_ra = Blake3Transcript::new(b"oracle-m3-ralign");
+    let (ra_p, ra_w) =
+        prove_row_alignment(&ra_spec, &ra_in, b"m3-ra", &mut tr_ra).map_err(|e| e.to_string())?;
+    let ra_post = tr_ra.squeeze_fp3(b"oracle_post");
+
+    // 6) LayerNorm (3 x 5).
+    let ln_spec = LayerNormSpec {
+        row_offset: 0,
+        real_rows: 3,
+        real_d: 5,
+        row_vars: 2,
+        d_vars: 3,
+        shared_unmasked_input: false,
+    };
+    let ln_x: Vec<u16> = vec![
+        0x453C, 0x3F80, 0xBF80, 0x3D80, 0x0000,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0xC040, 0x3F81, 0xC000, 0x3E80, 0x40A0,
+    ];
+    let ln_gamma: [u16; 5] = [0x3F81, 0x3FA0, 0xBF80, 0x4010, 0x3E99];
+    let ln_beta: [u16; 5] = [0x3E00, 0xBE40, 0x0000, 0x3F00, 0xBF10];
+    let ln_c = build_layernorm_circuit(&ln_spec).map_err(|e| e.to_string())?;
+    let mut tr_ln = Blake3Transcript::new(b"oracle-m3-ln");
+    let (ln_p, ln_w) =
+        prove_layernorm(&ln_spec, &ln_x, &ln_gamma, &ln_beta, b"m3-ln", &mut tr_ln)
+            .map_err(|e| e.to_string())?;
+    let ln_post = tr_ln.squeeze_fp3(b"oracle_post");
+
+    // 7) Causal Softmax + P_q16 (4 x 4 inside 4 x 4).
+    let sm_spec = CausalSoftmaxSpec {
+        active_len: 4,
+        t_vars: 2,
+    };
+    let sm_scores: Vec<u16> = vec![
+        0xC000, 0x7F00, 0x7F00, 0x7F00,
+        0xBF80, 0xBF80, 0x7F00, 0x7F00,
+        0xC2C8, 0x3F80, 0x4000, 0x7F00,
+        0x0000, 0x0000, 0x0000, 0x0000,
+    ];
+    let sm_c = build_causal_softmax_circuit(&sm_spec).map_err(|e| e.to_string())?;
+    let mut tr_sm = Blake3Transcript::new(b"oracle-m3-sm");
+    let (sm_p, sm_w) = prove_causal_softmax(&sm_spec, &sm_scores, b"m3-sm", &mut tr_sm)
+        .map_err(|e| e.to_string())?;
+    let sm_post = tr_sm.squeeze_fp3(b"oracle_post");
+
+    // 8) Strict lowest-index Argmax (row_offset = 3, real_rows = 4, p_vars = 3, vocab_size = 11, v_vars = 4).
+    let am_spec = ArgmaxSpec {
+        row_offset: 3,
+        real_rows: 4,
+        p_vars: 3,
+        vocab_size: 11,
+        v_vars: 4,
+    };
+    let mut am_logits = vec![0xC120u16; 4 * 11];
+    am_logits[2] = 0x4000;
+    am_logits[7] = 0x4000;
+    am_logits[1] = 0x3F80;
+    am_logits[11 + 10] = 0xBF80;
+    am_logits[22] = 0x0000;
+    for v in 0..11 {
+        am_logits[33 + v] = 0xC000;
+    }
+    let am_y_star: Vec<u32> = vec![2, 10, 0, 0];
+    let am_c = build_argmax_circuit(&am_spec, &am_y_star).map_err(|e| e.to_string())?;
+    let mut tr_am = Blake3Transcript::new(b"oracle-m3-argmax");
+    let (am_p, am_w): (ArgmaxProof, ArgmaxWitness) =
+        prove_argmax(&am_spec, &am_logits, &am_y_star, b"m3-am", &mut tr_am)
+            .map_err(|e| e.to_string())?;
+    let am_post = tr_am.squeeze_fp3(b"oracle_post");
+
+    let json_circ_bundle = |tag: &str,
+                            binding: &str,
+                            cs: &CircuitSpec,
+                            cols: &[MleFp],
+                            proof: &CircuitProof,
+                            aux: &CircuitAuxWitness,
+                            post: Fp3|
+     -> String {
+        format!(
+            "{{\"tag\":\"{tag}\",\"binding\":\"{binding}\",\"spec\":{},\"cols\":{},\"proof\":{},\"aux\":{},\"post\":{}}}",
+            json_circuit_spec(cs),
+            json_mles(cols),
+            json_circuit_proof(proof),
+            json_circuit_aux(aux),
+            json_fp3(post)
+        )
+    };
+
+    let ra_mus: Vec<u32> = ra_w.mus.iter().map(|&m| u32::from(m)).collect();
+    let ra_aligned: Vec<i64> = ra_w.aligned.iter().map(|&v| i64::from(v)).collect();
+    let ln_q_val_limbs: Vec<u32> = ln_c.row_q_bound.val_bits.limbs.iter().map(|c| c.0 as u32).collect();
+    let ln_q_slack_limbs: Vec<u32> = ln_c
+        .row_q_bound
+        .slack_bits
+        .as_ref()
+        .unwrap()
+        .limbs
+        .iter()
+        .map(|c| c.0 as u32)
+        .collect();
+    let sm_pq_val_limbs: Vec<u32> = sm_c.cell_p_q16_bound.val_bits.limbs.iter().map(|c| c.0 as u32).collect();
+    let sm_pq_slack_limbs: Vec<u32> = sm_c
+        .cell_p_q16_bound
+        .slack_bits
+        .as_ref()
+        .unwrap()
+        .limbs
+        .iter()
+        .map(|c| c.0 as u32)
+        .collect();
+
+    println!(
+        "{{\
+\"modulus\":{GOLDILOCKS_MODULUS},\
+\"m1_m3_parity_ok\":true,\
+\"indicators\":{{\"r_row\":{},\"r_col\":{},\"prefix_lt_5\":{},\"causal_5\":{},\"argmax_below\":{}}},\
+\"round_rne\":{{\"bundle\":{},\"vals\":[{}],\"exp2s\":[{}],\"out\":{},\"out_col\":{},\"wire_cols\":{{\"val\":{},\"exp2\":{},\"sign\":{},\"is_zero\":{},\"mag\":{},\"mag_inv\":{},\"msb\":{},\"en_hi\":{},\"rem_eq_half\":{},\"rem_gt_half\":{},\"round_up\":{},\"q\":{},\"ftz\":{},\"en_out\":{},\"carry\":{},\"frac_out\":{},\"frac_out_limb0\":{},\"out_frac\":{},\"out_sig\":{}}}}},\
+\"bf16_add\":{{\"bundle\":{},\"a\":{},\"b\":{},\"out\":{},\"out_col\":{}}},\
+\"bf16_mul\":{{\"bundle\":{},\"a\":{},\"b\":{},\"out\":{},\"out_col\":{}}},\
+\"rsqrt\":{{\"bundle\":{},\"x\":{},\"out\":{},\"out_col\":{}}},\
+\"recip\":{{\"bundle\":{},\"x\":{},\"out\":{},\"out_col\":{}}},\
+\"exp_nonpos\":{{\"bundle\":{},\"x\":{},\"out\":{},\"out_col\":{}}},\
+\"gelu_new\":{{\"bundle\":{},\"x\":{},\"out\":{},\"out_col\":{}}},\
+\"v_q20\":{{\"bundle\":{},\"x\":{},\"out\":{},\"out_col\":{}}},\
+\"row_alignment\":{{\"tag\":\"oracle-m3-ralign\",\"binding\":\"m3-ra\",\"row_offset\":{},\"real_rows\":{},\"real_cols\":{},\"is_max_col\":{},\"mu_col\":{},\"aligned_col\":{},\"spec\":{},\"row_cols\":{},\"cell_cols\":{},\"proof\":{},\"aux\":{},\"post\":{},\"x\":{},\"mus\":{},\"aligned\":{}}},\
+\"layernorm\":{{\"tag\":\"oracle-m3-ln\",\"binding\":\"m3-ln\",\"spec\":{},\"row_cols\":{},\"col_cols\":{},\"cell_cols\":{},\"proof\":{},\"aux\":{},\"post\":{},\"x\":{},\"gamma\":{},\"beta\":{},\"out\":{},\"out_bits_col\":{},\"q_col\":{},\"r_col\":{},\"q_shifted_col\":{},\"q_val_limbs\":{},\"q_val_ts\":{},\"q_slack_col\":{},\"q_slack_limbs\":{},\"q_slack_ts\":{},\"r_limb0\":{},\"r_slack\":{}}},\
+\"causal_softmax\":{{\"tag\":\"oracle-m3-sm\",\"binding\":\"m3-sm\",\"spec\":{},\"row_cols\":{},\"cell_cols\":{},\"proof\":{},\"aux\":{},\"post\":{},\"scores\":{},\"probs\":{},\"p_q16\":{},\"p_q16_col\":{},\"p_q16_val_limbs\":{},\"p_q16_val_ts\":{},\"p_q16_slack_col\":{},\"p_q16_slack_limbs\":{},\"p_q16_slack_ts\":{},\"sel_col\":{},\"e_tilde_col\":{},\"prob_bits_col\":{}}},\
+\"argmax\":{{\"tag\":\"oracle-m3-argmax\",\"binding\":\"m3-am\",\"am_spec\":{{\"row_offset\":{},\"real_rows\":{},\"p_vars\":{},\"vocab_size\":{},\"v_vars\":{}}},\"y_star\":{},\"logits\":{},\"dual_spec\":{},\"row_cols\":{},\"cell_cols\":{},\"win_col\":{},\"logits_col\":{},\"claimed_win\":{},\"lookup_sc\":{},\"eval_logits\":{},\"dual_proof\":{},\"aux\":{},\"post\":{}}}\
+}}",
+        json_fp3_slice(&r_row),
+        json_fp3_slice(&r_col),
+        json_fp3(pref5),
+        json_fp3(causal5),
+        json_fp3(am_below),
+        json_circ_bundle("oracle-m3-round-rne", "m3-rr", &rr_circ.circuit, &rr_cols, &rr_proof, &rr_aux, rr_post),
+        rr_vals.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+        rr_exp2s.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+        json_u16_slice(&rr_out),
+        rr_circ.wire.out.bits.0,
+        rr_circ.val_col.0,
+        rr_circ.exp2_col.0,
+        rr_circ.wire.sign.0,
+        rr_circ.wire.is_zero.0,
+        rr_circ.wire.mag.0,
+        rr_circ.wire.mag_inv.0,
+        rr_circ.wire.msb.0,
+        rr_circ.wire.en_hi.0,
+        rr_circ.wire.rem_eq_half.0,
+        rr_circ.wire.rem_gt_half.0,
+        rr_circ.wire.round_up.0,
+        rr_circ.wire.q.0,
+        rr_circ.wire.ftz.0,
+        rr_circ.wire.en_out.0,
+        rr_circ.wire.carry.0,
+        rr_circ.wire.frac_out.0,
+        rr_circ.wire.frac_out_bits.limbs[0].0,
+        rr_circ.wire.out.frac.0,
+        rr_circ.wire.out.sig.0,
+        json_circ_bundle("oracle-m3-add", "m3-add", &add_circ.circuit, &add_cols, &add_proof, &add_aux, add_post),
+        json_u16_slice(&ba_vals),
+        json_u16_slice(&bb_vals),
+        json_u16_slice(&add_out),
+        add_circ.add.round.out.bits.0,
+        json_circ_bundle("oracle-m3-mul", "m3-mul", &mul_circ.circuit, &mul_cols, &mul_proof, &mul_aux, mul_post),
+        json_u16_slice(&ba_vals),
+        json_u16_slice(&bb_vals),
+        json_u16_slice(&mul_out),
+        mul_circ.mul.round.out.bits.0,
+        json_circ_bundle("oracle-m3-rsqrt", "m3-rsq", &rsq_c.circuit, &rsq_cols, &rsq_p, &rsq_aux, rsq_post),
+        json_u16_slice(&pos_in),
+        json_u16_slice(&rsq_out),
+        rsq_c.op.round.out.bits.0,
+        json_circ_bundle("oracle-m3-recip", "m3-rec", &rec_c.circuit, &rec_cols, &rec_p, &rec_aux, rec_post),
+        json_u16_slice(&pos_in),
+        json_u16_slice(&rec_out),
+        rec_c.op.round.out.bits.0,
+        json_circ_bundle("oracle-m3-exp", "m3-exp", &exp_c.circuit, &exp_cols, &exp_p, &exp_aux, exp_post),
+        json_u16_slice(&exp_in),
+        json_u16_slice(&exp_out),
+        exp_c.op.out.bits.0,
+        json_circ_bundle("oracle-m3-gelu", "m3-gelu", &gelu_c.circuit, &gelu_cols, &gelu_p, &gelu_aux, gelu_post),
+        json_u16_slice(&gelu_in),
+        json_u16_slice(&gelu_out),
+        gelu_c.op.out.bits.0,
+        json_circ_bundle("oracle-m3-vq20", "m3-vq", &vq_c.circuit, &vq_cols, &vq_p, &vq_aux, vq_post),
+        json_u16_slice(&vq_in),
+        json_i64_slice(&vq_out),
+        vq_c.op.v_q20.0,
+        ra_spec.row_offset,
+        ra_spec.real_rows,
+        ra_spec.real_cols,
+        ra_c.wire.is_max.0,
+        ra_c.wire.row_mu.0,
+        ra_c.wire.align.aligned.0,
+        json_dual_spec(&ra_c.dual),
+        json_mles(&ra_w.row_cols),
+        json_mles(&ra_w.cell_cols),
+        json_dual_proof(&ra_p),
+        json_dual_aux(&ra_w.aux),
+        json_fp3(ra_post),
+        json_u16_slice(&ra_in),
+        json_u32_slice(&ra_mus),
+        json_i64_slice(&ra_aligned),
+        json_dual_spec(&ln_c.dual),
+        json_mles(&ln_w.row_cols),
+        json_mles(&ln_w.col_cols),
+        json_mles(&ln_w.cell_cols),
+        json_dual_proof(&ln_p),
+        json_dual_aux(&ln_w.aux),
+        json_fp3(ln_post),
+        json_u16_slice(&ln_x),
+        json_u16_slice(&ln_gamma),
+        json_u16_slice(&ln_beta),
+        json_u16_slice(&ln_w.out_bits),
+        ln_c.cell_out.round.out.bits.0,
+        ln_c.row_q.0,
+        ln_c.row_r.0,
+        ln_c.row_q_shifted.0,
+        json_u32_slice(&ln_q_val_limbs),
+        ln_c.row_q_bound.val_bits.top_shift.unwrap().0,
+        ln_c.row_q_bound.slack_col.unwrap().0,
+        json_u32_slice(&ln_q_slack_limbs),
+        ln_c.row_q_bound.slack_bits.as_ref().unwrap().top_shift.unwrap().0,
+        ln_c.row_r_bound.val_bits.limbs[0].0,
+        ln_c.row_r_bound.slack_col.unwrap().0,
+        json_dual_spec(&sm_c.dual),
+        json_mles(&sm_w.row_cols),
+        json_mles(&sm_w.cell_cols),
+        json_dual_proof(&sm_p),
+        json_dual_aux(&sm_w.aux),
+        json_fp3(sm_post),
+        json_u16_slice(&sm_scores),
+        json_u16_slice(&sm_w.probs_bf16),
+        json_i64_slice(&sm_w.probs_q16),
+        sm_c.cell_p_q16.0,
+        json_u32_slice(&sm_pq_val_limbs),
+        sm_c.cell_p_q16_bound.val_bits.top_shift.unwrap().0,
+        sm_c.cell_p_q16_bound.slack_col.unwrap().0,
+        json_u32_slice(&sm_pq_slack_limbs),
+        sm_c.cell_p_q16_bound.slack_bits.as_ref().unwrap().top_shift.unwrap().0,
+        sm_c.cell_sel.0,
+        sm_c.cell_e_tilde.aligned.0,
+        sm_c.cell_prob.round.out.bits.0,
+        am_spec.row_offset,
+        am_spec.real_rows,
+        am_spec.p_vars,
+        am_spec.vocab_size,
+        am_spec.v_vars,
+        json_u32_slice(&am_y_star),
+        json_u16_slice(&am_logits),
+        json_dual_spec(&am_c.dual),
+        json_mles(&am_w.row_cols),
+        json_mles(&am_w.cell_cols),
+        am_c.win.wire.bits.0,
+        am_c.logits.wire.bits.0,
+        json_fp3(am_p.claimed_win),
+        json_sumcheck(&am_p.lookup_sumcheck),
+        json_fp3(am_p.eval_logits_bits),
+        json_dual_proof(&am_p.dual_proof),
+        json_dual_aux(&am_w.aux),
+        json_fp3(am_post),
+    );
+    Ok(())
+}
+
+fn cmd_m3_gpt2_check(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err("usage: m3-gpt2-check <model.safetensors>".into());
+    }
+    verify_m1_m3_exhaustive_bit_parity()?;
+    println!("[M1<->M3] exhaustive 65,025 canonical BF16 bit-exact parity: OK");
+
+    let cfg = Gpt2Config::gpt2_small();
+    let t_load = Instant::now();
+    let weights = Gpt2Weights::from_safetensors_file(&args[0], cfg).map_err(|e| e.to_string())?;
+    let model = Gpt2Model::new(weights).map_err(|e| e.to_string())?;
+    let w = model.weights();
+    println!(
+        "loaded GPT-2 124M weights in {:.1} ms",
+        t_load.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Run real teacher-forced pass over 8 real GPT-2 tokens ("The quick brown fox jumps over the lazy").
+    let seq: Vec<u32> = vec![464, 2068, 7586, 21831, 18045, 625, 262, 16931];
+    let fwd = model
+        .forward_teacher_forced_range(&seq, 6, 8, true)
+        .map_err(|e| e.to_string())?;
+    let blk0 = &fwd.blocks[0];
+
+    // 1) Real GPT-2 Layer 0 ln_1 (E03): 4 rows x 768 padded to 4 x 1024!
+    let ln_rows = 4usize;
+    let ln_spec = LayerNormSpec {
+        row_offset: 0,
+        real_rows: ln_rows,
+        real_d: cfg.d_model,
+        row_vars: 2,
+        d_vars: 10,
+        shared_unmasked_input: false,
+    };
+    let ln_x: Vec<u16> = blk0.x_in[..ln_rows * cfg.d_model]
+        .iter()
+        .map(|b| b.to_bits())
+        .collect();
+    let ln_gamma: Vec<u16> = w.blocks[0].ln_1.gamma.iter().map(|b| b.to_bits()).collect();
+    let ln_beta: Vec<u16> = w.blocks[0].ln_1.beta.iter().map(|b| b.to_bits()).collect();
+    let t_ln_p = Instant::now();
+    let mut pt_ln = Blake3Transcript::new(b"gpt2-real-e03-ln1");
+    let (ln_proof, ln_wit) =
+        prove_layernorm(&ln_spec, &ln_x, &ln_gamma, &ln_beta, b"gpt2-l0-ln1", &mut pt_ln)
+            .map_err(|e| e.to_string())?;
+    let ln_prove_ms = t_ln_p.elapsed().as_secs_f64() * 1000.0;
+    let expected_ln: Vec<u16> = blk0.ln1_out[..ln_rows * cfg.d_model]
+        .iter()
+        .map(|b| b.to_bits())
+        .collect();
+    if ln_wit.out_bits != expected_ln {
+        return Err("Layer 0 ln_1 M3 proof output mismatch vs M1 witness!".into());
+    }
+    let t_ln_v = Instant::now();
+    let mut vt_ln = Blake3Transcript::new(b"gpt2-real-e03-ln1");
+    let _ = verify_layernorm_against_witnesses(&ln_spec, &ln_proof, &ln_wit, b"gpt2-l0-ln1", &mut vt_ln)
+        .map_err(|e| e.to_string())?;
+    let ln_verify_ms = t_ln_v.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[E03] GPT-2 L0 ln_1 (4x768 -> 4x1024): prove={ln_prove_ms:.1} ms, verify_oracle={ln_verify_ms:.1} ms, bit_exact=3072/3072"
+    );
+
+    // 1b) Shifted-window LayerNorm (E14 layout style: row_offset = 6, real_rows = 2 inside 8x1024)!
+    let ln_shift_spec = LayerNormSpec {
+        row_offset: 6,
+        real_rows: 2,
+        real_d: cfg.d_model,
+        row_vars: 3,
+        d_vars: 10,
+        shared_unmasked_input: false,
+    };
+    let ln_shift_x: Vec<u16> = blk0.x_in[6 * cfg.d_model..8 * cfg.d_model]
+        .iter()
+        .map(|b| b.to_bits())
+        .collect();
+    let expected_ln_shift: Vec<u16> = blk0.ln1_out[6 * cfg.d_model..8 * cfg.d_model]
+        .iter()
+        .map(|b| b.to_bits())
+        .collect();
+    let mut pt_lns = Blake3Transcript::new(b"gpt2-real-e14-shifted-ln");
+    let (lns_proof, lns_wit) = prove_layernorm(
+        &ln_shift_spec,
+        &ln_shift_x,
+        &ln_gamma,
+        &ln_beta,
+        b"gpt2-shifted-ln",
+        &mut pt_lns,
+    )
+    .map_err(|e| e.to_string())?;
+    if lns_wit.out_bits != expected_ln_shift {
+        return Err("Shifted LayerNorm M3 output mismatch vs M1 witness!".into());
+    }
+    let mut vt_lns = Blake3Transcript::new(b"gpt2-real-e14-shifted-ln");
+    let _ = verify_layernorm_against_witnesses(
+        &ln_shift_spec,
+        &lns_proof,
+        &lns_wit,
+        b"gpt2-shifted-ln",
+        &mut vt_lns,
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "[E14-window] GPT-2 shifted LayerNorm (rows 6..8 inside 8x1024): bit_exact=1536/1536, oracle_check=OK"
+    );
+
+    // 2) Real GPT-2 Layer 0 gelu_new (E11): 1 token x 3072 real MLP activations padded to 4096!
+    let gelu_spec = UnaryOpSpec {
+        num_vars: 12,
+        active_len: cfg.d_ff,
+    };
+    let gelu_in: Vec<u16> = blk0.mlp_fc_out[..cfg.d_ff].iter().map(|b| b.to_bits()).collect();
+    let t_g_p = Instant::now();
+    let mut pt_g = Blake3Transcript::new(b"gpt2-real-e11-gelu");
+    let (g_proof, g_cols, g_aux, g_out) =
+        prove_gelu_new(&gelu_spec, &gelu_in, b"gpt2-l0-gelu", &mut pt_g)
+            .map_err(|e| e.to_string())?;
+    let g_prove_ms = t_g_p.elapsed().as_secs_f64() * 1000.0;
+    let expected_gelu: Vec<u16> = blk0.gelu_out[..cfg.d_ff].iter().map(|b| b.to_bits()).collect();
+    if g_out != expected_gelu {
+        return Err("Layer 0 gelu_new M3 output mismatch vs M1 witness!".into());
+    }
+    let t_g_v = Instant::now();
+    let mut vt_g = Blake3Transcript::new(b"gpt2-real-e11-gelu");
+    let _ = verify_gelu_new_against_witnesses(&gelu_spec, &g_proof, &g_cols, &g_aux, b"gpt2-l0-gelu", &mut vt_g)
+        .map_err(|e| e.to_string())?;
+    let g_verify_ms = t_g_v.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[E11] GPT-2 L0 gelu_new (3072 -> 4096): prove={g_prove_ms:.1} ms, verify_oracle={g_verify_ms:.1} ms, bit_exact=3072/3072"
+    );
+
+    // 3) Real GPT-2 Layer 0 Head 0 causal Softmax + P_q16 (E06) and V_q20 (E07) over a
+    //    NON-POWER-OF-TWO active length (7 tokens inside 8x8 padded hypercube!), verifying the
+    //    FULL ungated E07 padded inner product DIRECTLY from the verified P_q16 and V_q20
+    //    witness columns (covering all 8 padded s slots including masked s > t and padded s = 7)!
+    let t_len = 7usize;
+    let padded_t = 8usize;
+    let d = cfg.d_model;
+    let dh = cfg.head_dim();
+    let mut k_aligned = Vec::with_capacity(t_len);
+    let mut v_bits_h0 = Vec::with_capacity(t_len * dh);
+    for t in 0..t_len {
+        let base = t * 3 * d;
+        k_aligned.push(align_bf16_row(&blk0.qkv[base + d..base + d + dh]));
+        for &vb in &blk0.qkv[base + 2 * d..base + 2 * d + dh] {
+            v_bits_h0.push(vb.to_bits());
+        }
+    }
+    let mut scores_h0 = vec![0u16; t_len * t_len];
+    for t in 0..t_len {
+        let base = t * 3 * d;
+        let (mu_q, mq) = align_bf16_row(&blk0.qkv[base..base + dh]);
+        for s in 0..=t {
+            let (mu_k, ref mk) = k_aligned[s];
+            let acc: i64 = mq
+                .iter()
+                .zip(mk.iter())
+                .map(|(&a, &b)| i64::from(a) * i64::from(b))
+                .sum();
+            let sc_bf = if acc == 0 {
+                Bf16::ZERO
+            } else {
+                round_scaled_i128_to_bf16(i128::from(acc), i32::from(mu_q) + i32::from(mu_k) - 303)
+                    .map_err(|e| e.to_string())?
+            };
+            scores_h0[t * t_len + s] = sc_bf.to_bits();
+        }
+    }
+    let sm_spec = CausalSoftmaxSpec {
+        active_len: t_len,
+        t_vars: 3,
+    };
+    let sm_c = build_causal_softmax_circuit(&sm_spec).map_err(|e| e.to_string())?;
+    let t_sm_p = Instant::now();
+    let mut pt_sm = Blake3Transcript::new(b"gpt2-real-e06-sm");
+    let (sm_proof, sm_wit) = prove_causal_softmax(&sm_spec, &scores_h0, b"gpt2-l0-h0-sm", &mut pt_sm)
+        .map_err(|e| e.to_string())?;
+    let sm_prove_ms = t_sm_p.elapsed().as_secs_f64() * 1000.0;
+    let t_sm_v = Instant::now();
+    let mut vt_sm = Blake3Transcript::new(b"gpt2-real-e06-sm");
+    let _ = verify_causal_softmax_against_witnesses(&sm_spec, &sm_proof, &sm_wit, b"gpt2-l0-h0-sm", &mut vt_sm)
+        .map_err(|e| e.to_string())?;
+    let sm_verify_ms = t_sm_v.elapsed().as_secs_f64() * 1000.0;
+
+    let vq_spec = UnaryOpSpec {
+        num_vars: 9,
+        active_len: t_len * dh,
+    };
+    let vq_c = build_v_q20_circuit(&vq_spec).map_err(|e| e.to_string())?;
+    let t_vq_p = Instant::now();
+    let mut pt_vq = Blake3Transcript::new(b"gpt2-real-e07-vq20");
+    let (vq_proof, vq_cols, vq_aux, vq_out) =
+        prove_v_q20(&vq_spec, &v_bits_h0, b"gpt2-l0-h0-vq", &mut pt_vq)
+            .map_err(|e| e.to_string())?;
+    let vq_prove_ms = t_vq_p.elapsed().as_secs_f64() * 1000.0;
+    let mut vt_vq = Blake3Transcript::new(b"gpt2-real-e07-vq20");
+    let _ = verify_v_q20_against_witnesses(&vq_spec, &vq_proof, &vq_cols, &vq_aux, b"gpt2-l0-h0-vq", &mut vt_vq)
+        .map_err(|e| e.to_string())?;
+
+    // Directly read the verified P_q16 and V_q20 witness columns, confirm exact parity with
+    // convenience arrays AND zero padding, and run the FULL ungated padded product over s in 0..8!
+    let p_q16_col = sm_wit.cell_cols[sm_c.cell_p_q16.0].evals();
+    let v_q20_col = vq_cols[vq_c.op.v_q20.0].evals();
+    for t in 0..padded_t {
+        for s in 0..padded_t {
+            let fp_val = p_q16_col[(t << 3) | s];
+            if t < t_len && s <= t {
+                if fp_val != Fp::from_signed_i64(sm_wit.probs_q16[t * t_len + s]).unwrap() {
+                    return Err(format!("P_q16 witness column drift at ({t}, {s})"));
+                }
+            } else if !fp_val.is_zero() {
+                return Err(format!("Non-zero P_q16 off-triangle/padded cell at ({t}, {s})"));
+            }
+        }
+    }
+    for idx in 0..(1usize << 9) {
+        let fp_val = v_q20_col[idx];
+        if idx < t_len * dh {
+            if fp_val != Fp::from_signed_i64(vq_out[idx]).unwrap() {
+                return Err(format!("V_q20 witness column drift at {idx}"));
+            }
+        } else if !fp_val.is_zero() {
+            return Err(format!("Non-zero V_q20 padded cell at {idx}"));
+        }
+    }
+    for t in 0..padded_t {
+        for i in 0..dh {
+            let mut acc_fp = Fp::ZERO;
+            for s in 0..padded_t {
+                let p_fp = p_q16_col[(t << 3) | s];
+                let v_fp = v_q20_col[s * dh + i];
+                acc_fp += p_fp * v_fp;
+            }
+            let acc_i128 = i128::from(acc_fp.to_signed_i64());
+            let got = if acc_i128 == 0 {
+                Bf16::ZERO
+            } else {
+                round_scaled_i128_to_bf16(acc_i128, -36).map_err(|e| e.to_string())?
+            };
+            if t < t_len {
+                let exp = blk0.attn_ctx[t * d + i];
+                if got != exp {
+                    return Err(format!("L0 H0 full-padded context mismatch at ({t}, {i}): {got:?} vs {exp:?}"));
+                }
+            } else if got != Bf16::ZERO {
+                return Err(format!("L0 H0 padded row {t} produced non-zero context at {i}"));
+            }
+        }
+    }
+    println!(
+        "[E06+E07] GPT-2 L0 H0 causal Softmax+P_q16 (7x7 -> 8x8) & V_q20 (448 -> 512): sm_prove={sm_prove_ms:.1} ms, sm_verify={sm_verify_ms:.1} ms, vq_prove={vq_prove_ms:.1} ms, full_padded_ctx_bit_exact=448/448 (+64 zero-padded)"
+    );
+
+    // 4) Real GPT-2 FULL-VOCAB lm_head Argmax (E15, V = 50,257 -> 65,536, v_vars = 16, 2 real reply rows)!
+    let am_spec = ArgmaxSpec {
+        row_offset: 0,
+        real_rows: 2,
+        p_vars: 1,
+        vocab_size: cfg.vocab_size,
+        v_vars: 16,
+    };
+    let am_logits: Vec<u16> = fwd.logits.iter().map(|b| b.to_bits()).collect();
+    let t_am_p = Instant::now();
+    let mut pt_am = Blake3Transcript::new(b"gpt2-real-e15-argmax");
+    let (am_proof, am_wit) =
+        prove_argmax(&am_spec, &am_logits, &fwd.top_tokens, b"gpt2-e15", &mut pt_am)
+            .map_err(|e| e.to_string())?;
+    let am_prove_ms = t_am_p.elapsed().as_secs_f64() * 1000.0;
+
+    let am_coms = field_iop::DualDomainCommitments {
+        row_cols: am_wit.row_cols.iter().map(MleFp::digest).collect(),
+        col_cols: None,
+        cell_cols: am_wit.cell_cols.iter().map(MleFp::digest).collect(),
+    };
+    let t_am_v_iop = Instant::now();
+    let mut vt_am_iop = Blake3Transcript::new(b"gpt2-real-e15-argmax");
+    let _ = verify_argmax(&am_spec, &fwd.top_tokens, &am_proof, &am_coms, b"gpt2-e15", &mut vt_am_iop)
+        .map_err(|e| e.to_string())?;
+    let am_verify_iop_ms = t_am_v_iop.elapsed().as_secs_f64() * 1000.0;
+
+    let mut vt_am_full = Blake3Transcript::new(b"gpt2-real-e15-argmax");
+    let _ = verify_argmax_against_witnesses(
+        &am_spec,
+        &fwd.top_tokens,
+        &am_proof,
+        &am_wit,
+        b"gpt2-e15",
+        &mut vt_am_full,
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "[E15] GPT-2 full-vocab argmax (2 x 50257 -> 2 x 65536, winners={:?}): prove={am_prove_ms:.1} ms, verify_iop={am_verify_iop_ms:.2} ms, oracle_check=OK",
+        fwd.top_tokens
     );
 
     Ok(())

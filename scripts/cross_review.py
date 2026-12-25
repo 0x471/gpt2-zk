@@ -45,6 +45,8 @@ GATES: dict[str, list[str]] = {
     ],
     "gate3": [
         "docs/spec.md",
+        "docs/statement.md",
+        "crates/field-iop/src/lib.rs",
         "crates/field-iop/src/bits.rs",
         "crates/field-iop/src/nonlin.rs",
         "crates/field-iop/src/argmax.rs",

@@ -222,8 +222,11 @@ pub const fn align_bf16_to_mu(x: Bf16, mu: u8) -> i32 {
 /// Exact canonical `BF16` addition (`bf16_add`) aligned onto the shared 24-bit grid.
 ///
 /// For any pair `(a, b)`, `delta <= 16` preserves all bits with zero truncation, and
-/// `delta >= 17` implies `|smaller| < 2^-16 * |larger| << 0.5 ULP`, so this matches
-/// exact IEEE-754 RNE `BF16` addition on every finite pair.
+/// `delta >= 17` implies `|smaller| < 2^-16 * |larger| << 0.5 ULP`. Subject to this
+/// protocol's canonical rules - pre-round flush-to-zero (`+0.0`) whenever the exact sum
+/// has magnitude `< 2^-126` (no subnormals), and `Err(NumericError::Overflow)` whenever
+/// the rounded exponent reaches `255` (no infinities) - this matches exact IEEE-754 RNE
+/// `BF16` addition on every in-range canonical pair.
 pub const fn bf16_add(a: Bf16, b: Bf16) -> Result<Bf16, NumericError> {
     if a.is_zero() {
         return Ok(b);
