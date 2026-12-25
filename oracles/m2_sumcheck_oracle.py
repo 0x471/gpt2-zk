@@ -21,6 +21,13 @@ import subprocess
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 P = (1 << 64) - (1 << 32) + 1
+MAX_SUMCHECK_DEGREE = 16
+
+
+def require(cond: bool, msg: str) -> None:
+    """Unconditional check that cannot be stripped under `python3 -O`."""
+    if not cond:
+        raise RuntimeError(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -180,29 +187,37 @@ def blake3_xof(data: bytes, out_len: int) -> bytes:
 
 
 def check_blake3_official_vectors() -> None:
-    assert (
+    require(
         blake3_xof(b"", 32).hex()
-        == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "BLAKE3 empty vector mismatch",
     )
-    assert (
+    require(
         blake3_xof(b"abc", 32).hex()
-        == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        "BLAKE3 abc vector mismatch",
     )
-    assert (
+    require(
         blake3_xof(bytes(i % 251 for i in range(1024)), 32).hex()
-        == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+        == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+        "BLAKE3 1024-byte vector mismatch",
     )
-    assert (
+    require(
         blake3_xof(bytes(i % 251 for i in range(2048)), 32).hex()
-        == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+        == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+        "BLAKE3 2048-byte vector mismatch",
     )
-    assert (
+    require(
         blake3_xof(bytes(i % 251 for i in range(4096)), 32).hex()
-        == "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+        == "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+        "BLAKE3 4096-byte vector mismatch",
     )
     x96 = blake3_xof(b"abc", 96)
-    assert x96[:32].hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
-    assert len(x96) == 96
+    require(
+        x96[:32].hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        and len(x96) == 96,
+        "BLAKE3 XOF prefix mismatch",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +460,8 @@ def verify_sumcheck(
     round_polys: list[list[Fp3]],
     tr: PyTranscript,
 ) -> tuple[list[Fp3], Fp3]:
+    if max_degree < 0 or max_degree > MAX_SUMCHECK_DEGREE or (num_vars > 0 and max_degree == 0):
+        raise ValueError(f"invalid sumcheck degree {max_degree} for num_vars={num_vars}")
     if len(round_polys) != num_vars:
         raise ValueError(f"round count mismatch: {len(round_polys)} != {num_vars}")
     tr.absorb_u64(b"sc_num_vars", num_vars)
@@ -714,75 +731,91 @@ def main() -> int:
         check=True,
     )
     data = json.loads(proc.stdout)
-    assert data["modulus"] == P
+    require(data["modulus"] == P, "modulus mismatch")
 
     # 1) Independent Fp3 arithmetic & Frobenius verification.
     fv = data["field_vec"]
     a = fp3_check(fv["a"])
     b = fp3_check(fv["b"])
-    assert fp3_add(a, b) == fp3_check(fv["sum"])
-    assert fp3_sub(a, b) == fp3_check(fv["diff"])
-    assert fp3_mul_schoolbook(a, b) == fp3_check(fv["prod"])
-    assert fp3_inv_frobenius(a) == fp3_check(fv["inv_a"])
-    assert fp3_pow((0, 1, 0), P) == fp3_check(fv["u_p"])
+    require(fp3_add(a, b) == fp3_check(fv["sum"]), "Fp3 add mismatch")
+    require(fp3_sub(a, b) == fp3_check(fv["diff"]), "Fp3 sub mismatch")
+    require(fp3_mul_schoolbook(a, b) == fp3_check(fv["prod"]), "Fp3 mul mismatch")
+    require(fp3_inv_frobenius(a) == fp3_check(fv["inv_a"]), "Fp3 inv mismatch")
+    require(fp3_pow((0, 1, 0), P) == fp3_check(fv["u_p"]), "Fp3 Frobenius u^p mismatch")
     print("[oracle] Fp / Fp3 schoolbook mul, Frobenius inv, and u^p: PASS")
 
     # 2) Independent degree-3 general sumcheck verification.
     # Low-level sumcheck owns ONLY header + round polys; post_challenge is squeezed immediately
     # after the last round without absorbing local prover final_evals.
     gs = data["general_sc"]
+    require(gs["num_vars"] == 4 and gs["max_degree"] == 3, "unexpected general_sc shape")
     tr = PyTranscript(gs["tag"].encode())
     rpolys = [[fp3_check(c) for c in p] for p in gs["round_polys"]]
     ch, fin = verify_sumcheck(
         fp3_check(gs["claimed_sum"]), gs["num_vars"], gs["max_degree"], rpolys, tr
     )
-    assert ch == [fp3_check(c) for c in gs["challenges"]]
+    require(ch == [fp3_check(c) for c in gs["challenges"]], "sumcheck challenges mismatch")
     f_ev = mle_eval_fp3([fp3_check(x) for x in gs["f"]], ch)
     g_ev = mle_eval_fp3([fp3_check(x) for x in gs["g"]], ch)
     h_ev = mle_eval_fp3([fp3_check(x) for x in gs["h"]], ch)
-    assert [f_ev, g_ev, h_ev] == [fp3_check(x) for x in gs["final_evals"]]
+    require([f_ev, g_ev, h_ev] == [fp3_check(x) for x in gs["final_evals"]], "final_evals mismatch")
     expected_fin = fp3_add(
         fp3_mul_schoolbook(fp3_mul_schoolbook(f_ev, g_ev), h_ev),
         fp3_mul_schoolbook(fp3_mul_schoolbook(f_ev, f_ev), f_ev),
     )
-    assert fin == expected_fin
-    assert tr.squeeze_fp3(b"oracle_post") == fp3_check(gs["post_challenge"])
+    require(fin == expected_fin, "general sumcheck final_claim mismatch")
+    require(tr.squeeze_fp3(b"oracle_post") == fp3_check(gs["post_challenge"]), "general post_challenge mismatch")
     print("[oracle] General degree-3 sumcheck + transcript ownership contract: PASS")
 
     # 3) Standard and transposed Thaler MatMul (with recomputed oracle commitments).
     mm_post, mm_r_row, mm_r_col = verify_matmul_case(data["matmul_std"])
-    assert mm_post == fp3_check(data["matmul_std"]["post_challenge"])
+    require(mm_post == fp3_check(data["matmul_std"]["post_challenge"]), "matmul_std post mismatch")
     mmt_post, _, _ = verify_matmul_case(data["matmul_trans"])
-    assert mmt_post == fp3_check(data["matmul_trans"]["post_challenge"])
+    require(mmt_post == fp3_check(data["matmul_trans"]["post_challenge"]), "matmul_trans post mismatch")
     print("[oracle] Thaler MatMul (standard & transposed) bit-exact parity: PASS")
 
     # 4) 12-head batched Q*K^T and P*V.
     qkt_post, qkt_r_row, qkt_r_col = verify_batched_case(data["batched_qkt"])
-    assert qkt_post == fp3_check(data["batched_qkt"]["post_challenge"])
+    require(qkt_post == fp3_check(data["batched_qkt"]["post_challenge"]), "batched_qkt post mismatch")
     pv_post, _, _ = verify_batched_case(data["batched_pv"])
-    assert pv_post == fp3_check(data["batched_pv"]["post_challenge"])
+    require(pv_post == fp3_check(data["batched_pv"]["post_challenge"]), "batched_pv post mismatch")
     print("[oracle] 12-head batched MatMul (Q*K^T & P*V) bit-exact parity: PASS")
 
     # 5) Small sparse wte lookup (E01) + tied lm_head (E14) sharing W_emb.
     lu_post, lu_r_t = verify_sparse_lookup_case(data["sparse_lookup"])
-    assert lu_post == fp3_check(data["sparse_lookup"]["post_challenge"])
+    require(lu_post == fp3_check(data["sparse_lookup"]["post_challenge"]), "sparse_lookup post mismatch")
     lm_post, _, _ = verify_matmul_case(
         data["tied_lm_head"], b_override=data["sparse_lookup"]["w_emb"]
     )
-    assert lm_post == fp3_check(data["tied_lm_head"]["post_challenge"])
+    require(lm_post == fp3_check(data["tied_lm_head"]["post_challenge"]), "tied_lm_head post mismatch")
     print("[oracle] Small sparse wte lookup (E01) + tied lm_head (E14) bit-exact parity: PASS")
 
     # 6) Full 16-round GPT-2 vocab & context sparse wte lookup (V=50257->65536, T_active=1023->1024).
     lu16 = data["sparse_lookup_16r"]
-    assert lu16["spec"]["vocab_size"] == 50_257
-    assert lu16["spec"]["v_vars"] == 16
-    assert lu16["spec"]["active_len"] == 1023
-    assert len(lu16["proof"]["round_polys"]) == 16
+    require(lu16["spec"]["vocab_size"] == 50_257, "16r vocab_size mismatch")
+    require(lu16["spec"]["v_vars"] == 16, "16r v_vars mismatch")
+    require(lu16["spec"]["active_len"] == 1023, "16r active_len mismatch")
+    require(len(lu16["proof"]["round_polys"]) == 16, "16r round count mismatch")
     lu16_post, _ = verify_sparse_lookup_case(lu16)
-    assert lu16_post == fp3_check(lu16["post_challenge"])
+    require(lu16_post == fp3_check(lu16["post_challenge"]), "16r post mismatch")
     print("[oracle] Full 16-round GPT-2 vocab (V=50257, T=1023) sparse lookup parity: PASS")
 
-    # 7) Negative adversarial mutations (single-entry + adaptive Cramer 4-cell swaps).
+    # 7) Negative adversarial mutations (degree bounds, single-entry, non-canonical Fp, adaptive Cramer swaps).
+    assert_rejects(
+        "invalid sumcheck degree 0 for num_vars=1",
+        lambda: verify_sumcheck((2, 0, 0), 1, 0, [[(1, 0, 0)]], PyTranscript(b"bad-deg0")),
+    )
+    assert_rejects(
+        "invalid sumcheck degree 17 > MAX_SUMCHECK_DEGREE",
+        lambda: verify_sumcheck(
+            (2, 0, 0),
+            1,
+            17,
+            [[(1, 0, 0)] + [(0, 0, 0)] * 17],
+            PyTranscript(b"bad-deg17"),
+        ),
+    )
+
     bad_mm = copy.deepcopy(data["matmul_std"])
     bad_mm["proof"]["round_polys"][1][0][0] = (bad_mm["proof"]["round_polys"][1][0][0] + 1) % P
     assert_rejects("tamper matmul round poly", lambda: verify_matmul_case(bad_mm))
@@ -800,11 +833,12 @@ def main() -> int:
         for i, j in cells
     ]
     d_mm = kernel4(w_mm)
-    assert any(x != 0 for x in d_mm)
+    require(any(x != 0 for x in d_mm), "kernel4 returned zero vector")
     for (i, j), delta in zip(cells, d_mm):
         swap_mm["c"][i * cols_pad + j] = (swap_mm["c"][i * cols_pad + j] + delta) % P
-    assert eval_matrix_fp(swap_mm["c"], mm_r_row, mm_r_col) == fp3_check(
-        swap_mm["proof"]["claimed_c"]
+    require(
+        eval_matrix_fp(swap_mm["c"], mm_r_row, mm_r_col) == fp3_check(swap_mm["proof"]["claimed_c"]),
+        "Cramer MatMul swap failed to preserve C~",
     )
     assert_rejects("adaptive Cramer 4-cell MatMul C swap", lambda: verify_matmul_case(swap_mm))
 
@@ -822,8 +856,10 @@ def main() -> int:
     d_bmm = kernel4(w_bmm)
     for (i, j), delta in zip(cells, d_bmm):
         swap_bmm["cs"][9][i * bcols_pad + j] = (swap_bmm["cs"][9][i * bcols_pad + j] + delta) % P
-    assert eval_matrix_fp(swap_bmm["cs"][9], qkt_r_row, qkt_r_col) == fp3_check(
-        swap_bmm["proof"]["claimed_cs"][9]
+    require(
+        eval_matrix_fp(swap_bmm["cs"][9], qkt_r_row, qkt_r_col)
+        == fp3_check(swap_bmm["proof"]["claimed_cs"][9]),
+        "Cramer batched swap failed to preserve C_9~",
     )
     assert_rejects("adaptive Cramer 4-cell batched head swap", lambda: verify_batched_case(swap_bmm))
 
@@ -841,8 +877,11 @@ def main() -> int:
     d_lu_act = kernel4([eq_eval_index(lu_r_t, t) for t in active_slots])
     for t, delta in zip(active_slots, d_lu_act):
         swap_lu_act["nu_tok"][t] = (swap_lu_act["nu_tok"][t] + delta) % P
-    assert swap_lu_act["nu_tok"][7] == 0
-    assert mle_eval_fp(swap_lu_act["nu_tok"], lu_r_t) == fp3_check(swap_lu_act["proof"]["claimed_nu"])
+    require(swap_lu_act["nu_tok"][7] == 0, "active swap altered padding")
+    require(
+        mle_eval_fp(swap_lu_act["nu_tok"], lu_r_t) == fp3_check(swap_lu_act["proof"]["claimed_nu"]),
+        "Cramer active nu_tok swap failed to preserve nu_tok~",
+    )
     assert_rejects(
         "adaptive Cramer 4-cell active nu_tok swap", lambda: verify_sparse_lookup_case(swap_lu_act)
     )
@@ -853,8 +892,11 @@ def main() -> int:
     d_lu = kernel4([eq_eval_index(lu_r_t, t) for t in slots])
     for t, delta in zip(slots, d_lu):
         swap_lu["nu_tok"][t] = (swap_lu["nu_tok"][t] + delta) % P
-    assert swap_lu["nu_tok"][7] != 0
-    assert mle_eval_fp(swap_lu["nu_tok"], lu_r_t) == fp3_check(swap_lu["proof"]["claimed_nu"])
+    require(swap_lu["nu_tok"][7] != 0, "padding swap did not change slot 7")
+    require(
+        mle_eval_fp(swap_lu["nu_tok"], lu_r_t) == fp3_check(swap_lu["proof"]["claimed_nu"]),
+        "Cramer padding nu_tok swap failed to preserve nu_tok~",
+    )
     assert_rejects(
         "adaptive Cramer 4-cell nu_tok padding swap", lambda: verify_sparse_lookup_case(swap_lu)
     )
@@ -871,7 +913,9 @@ def main() -> int:
     bad_lu_nu["proof"]["eval_nu_v"][0] = (bad_lu_nu["proof"]["eval_nu_v"][0] + 1) % P
     assert_rejects("tamper eval_nu_v", lambda: verify_sparse_lookup_case(bad_lu_nu))
 
-    print("[oracle] All 12 adversarial mutation checks (including 4 adaptive Cramer swaps & non-canonical Fp) rejected: PASS")
+    print(
+        "[oracle] All 14 adversarial mutation checks (degree bounds, 4 Cramer swaps, non-canonical Fp) rejected: PASS"
+    )
     return 0
 
 

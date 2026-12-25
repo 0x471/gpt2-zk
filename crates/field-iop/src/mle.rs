@@ -608,6 +608,35 @@ impl MatrixFp {
         Ok(mat)
     }
 
+    /// Validates a transposed permuted `W_qkv` weight matrix (`[4096, 2^k_vars]`, where row
+    /// `lane = sec * 1024 + h * 64 + i` holds column `lane` of `W_qkv`), enforcing strictly
+    /// `Fp::ZERO` in all `1,792` padded lane rows (`[768, 1024)`, `[1792, 2048)`, `[2816, 4096)`)
+    /// and all padded columns (`k >= real_k`).
+    pub fn from_qkv_weights_transposed_checked(
+        real_k: usize,
+        k_vars: usize,
+        evals: Vec<Fp>,
+    ) -> Result<Self, IopError> {
+        let row_vars = 12usize;
+        let real_rows = 2 * 1024 + 12 * 64; // 2816
+        let mat = Self::from_padded_checked(real_rows, real_k, row_vars, k_vars, evals)?;
+        let padded_cols = 1usize << k_vars;
+        let raw = mat.mle.evals();
+        for gap in [768..1024, 1792..2048] {
+            for lane in gap {
+                let row_base = lane * padded_cols;
+                for k in 0..real_k {
+                    if !raw[row_base + k].is_zero() {
+                        return Err(IopError::NonZeroPadding(format!(
+                            "non-zero entry in internal transposed QKV weight gap at ({lane}, {k})"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(mat)
+    }
+
     /// Canonical domain-separated `BLAKE3` digest of this `MatrixFp` (binds shape, padding
     /// variables, and all hypercube evaluations into the transcript before squeezing challenges).
     #[must_use]
@@ -851,6 +880,16 @@ mod tests {
                     Err(IopError::NonZeroPadding(_))
                 ),
                 "expected NonZeroPadding for QKV col {bad_col}"
+            );
+            // Transposed W_qkv [4096, 2^k_vars] validator rejects the same internal/suffix lane gaps!
+            let mut bad_wqkv_t = vec![Fp::ZERO; 4096 * 4];
+            bad_wqkv_t[bad_col * 4] = Fp::ONE;
+            assert!(
+                matches!(
+                    MatrixFp::from_qkv_weights_transposed_checked(3, 2, bad_wqkv_t),
+                    Err(IopError::NonZeroPadding(_))
+                ),
+                "expected NonZeroPadding for transposed QKV weight lane {bad_col}"
             );
         }
     }

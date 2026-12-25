@@ -38,6 +38,16 @@ pub trait Transcript {
         self.absorb_bytes(label, &x.to_le_bytes());
     }
 
+    /// Absorbs a labeled slice of `u32` values in canonical little-endian byte order with
+    /// length prefix `(vals.len() * 4) as u64`. Implementations may stream without allocating.
+    fn absorb_u32_slice(&mut self, label: &'static [u8], vals: &[u32]) {
+        let mut buf = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.absorb_bytes(label, &buf);
+    }
+
     /// Squeezes a uniform random challenge in `Fp3` bound to all previously absorbed messages.
     fn squeeze_fp3(&mut self, label: &'static [u8]) -> Fp3;
 }
@@ -87,6 +97,16 @@ impl Transcript for Blake3Transcript {
         self.hasher.update(label);
         self.hasher.update(&(data.len() as u64).to_le_bytes());
         self.hasher.update(data);
+    }
+
+    fn absorb_u32_slice(&mut self, label: &'static [u8], vals: &[u32]) {
+        self.hasher.update(&[0x01u8]);
+        self.hasher.update(&(label.len() as u64).to_le_bytes());
+        self.hasher.update(label);
+        self.hasher.update(&((vals.len() as u64) * 4).to_le_bytes());
+        for &v in vals {
+            self.hasher.update(&v.to_le_bytes());
+        }
     }
 
     fn squeeze_fp3(&mut self, label: &'static [u8]) -> Fp3 {

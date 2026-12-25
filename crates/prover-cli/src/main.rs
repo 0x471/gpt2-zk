@@ -605,7 +605,7 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
     let e01_verify_iop_ms = t_e01_v.elapsed().as_secs_f64() * 1000.0;
 
     let mut vt_e01_full = Blake3Transcript::new(b"gpt2-real-e01");
-    verify_sparse_wte_lookup_against_oracles(
+    let _ = verify_sparse_wte_lookup_against_oracles(
         &lu_spec,
         &seq_in,
         &e01_proof,
@@ -657,13 +657,18 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let w_qkv_t_fp: Vec<Fp> = w_qkv_t_i32
-        .iter()
-        .map(|&v| Fp::from_signed_i64(i64::from(v)).unwrap())
-        .collect();
-    let b_e04 = MatrixFp::from_dense_row_major(qkv_real_cols, 768, &w_qkv_t_fp)
+    let mut w_qkv_padded = vec![Fp::ZERO; 4096 * 1024];
+    for lane in 0..qkv_real_cols {
+        for k in 0..768 {
+            w_qkv_padded[lane * 1024 + k] =
+                Fp::from_signed_i64(i64::from(w_qkv_t_i32[lane * 768 + k])).unwrap();
+        }
+    }
+    let b_e04 = MatrixFp::from_qkv_weights_transposed_checked(768, 10, w_qkv_padded)
         .map_err(|e| e.to_string())?;
-    let c_e04 = matmul_i32_to_matrix_fp(&ln1_i32, 1023, 768, &w_qkv_t_i32, qkv_real_cols, true)?;
+    let c_e04_raw = matmul_i32_to_matrix_fp(&ln1_i32, 1023, 768, &w_qkv_t_i32, qkv_real_cols, true)?;
+    let c_e04 = MatrixFp::from_qkv_permuted_checked(1023, 10, c_e04_raw.mle().evals().to_vec())
+        .map_err(|e| e.to_string())?;
     let e04_spec = MatMulSpec::new(1023, 768, qkv_real_cols, true).map_err(|e| e.to_string())?;
     let e04_com = MatMulCommitments::from_matrices(&a_e04, &b_e04, &c_e04);
 
@@ -688,7 +693,7 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
     let e04_verify_iop_ms = t_e04_v.elapsed().as_secs_f64() * 1000.0;
 
     let mut vt_e04_full = Blake3Transcript::new(b"gpt2-real-e04");
-    verify_matmul_against_matrices(
+    let _ = verify_matmul_against_matrices(
         &e04_spec,
         &e04_proof,
         &a_e04,
@@ -763,7 +768,7 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
     let e05_verify_iop_ms = t_e05_v.elapsed().as_secs_f64() * 1000.0;
 
     let mut vt_e05_full = Blake3Transcript::new(b"gpt2-real-e05");
-    verify_batched_matmul_against_matrices(
+    let _ = verify_batched_matmul_against_matrices(
         &e05_spec,
         &e05_proof,
         &q_mats,
@@ -814,7 +819,7 @@ fn cmd_m2_gpt2_check(args: &[String]) -> Result<(), String> {
     let e14_verify_iop_ms = t_e14_v.elapsed().as_secs_f64() * 1000.0;
 
     let mut vt_e14_full = Blake3Transcript::new(b"gpt2-real-e14");
-    verify_matmul_against_matrices(
+    let _ = verify_matmul_against_matrices(
         &e14_spec,
         &e14_proof,
         &h_e14,

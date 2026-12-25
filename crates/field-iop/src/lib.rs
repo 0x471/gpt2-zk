@@ -13,13 +13,14 @@ pub const GOLDILOCKS_HALF: u64 = GOLDILOCKS_MODULUS / 2;
 
 pub use field::{FieldError, Fp, Fp3};
 pub use matmul::{
-    BatchedMatMulCommitments, BatchedMatMulOracleClaims, BatchedMatMulProof, MatMulCommitments,
-    MatMulOracleClaims, MatMulProof, MatMulSpec, SparseLookupCommitments, SparseLookupOracleClaims,
+    BatchedMatMulCommitments, BatchedMatMulOracleClaims, BatchedMatMulProof, GPT2_ACTIVE_SEQ_LEN,
+    GPT2_PROMPT_LEN, GPT2_REPLY_LEN, GPT2_VOCAB_SIZE, MatMulCommitments, MatMulOracleClaims,
+    MatMulProof, MatMulSpec, SparseLookupCommitments, SparseLookupOracleClaims,
     SparseLookupOracles, SparseLookupProof, SparseLookupSpec, SubcubeRef, build_wte_lookup_outputs,
-    matmul_fp, prove_batched_matmul, prove_matmul, prove_sparse_wte_lookup, validate_public_io,
-    verify_batched_matmul, verify_batched_matmul_against_matrices, verify_matmul,
-    verify_matmul_against_matrices, verify_sparse_wte_lookup,
-    verify_sparse_wte_lookup_against_oracles,
+    matmul_fp, prove_batched_matmul, prove_matmul, prove_sparse_wte_lookup,
+    validate_gpt2_public_io, validate_public_io, verify_batched_matmul,
+    verify_batched_matmul_against_matrices, verify_matmul, verify_matmul_against_matrices,
+    verify_sparse_wte_lookup, verify_sparse_wte_lookup_against_oracles,
 };
 pub use mle::{IopError, MAX_MLE_VARS, MatrixFp, MleFp, MleFp3, eq_eval, eq_eval_point_index, eq_table};
 pub use sumcheck::{

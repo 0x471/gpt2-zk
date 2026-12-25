@@ -269,18 +269,39 @@ impl SparseLookupCommitments {
     }
 }
 
-/// Statement-level validator checking that EVERY public prompt and reply token (all `P + R`
-/// tokens, including the final `reply[R - 1]` which is checked in `E15` and never enters `E01`'s
-/// `seq_in`) lies strictly in `0..vocab_size`. Must be called before starting any sub-protocol.
+/// Fixed GPT-2 prompt length (`P = 512`).
+pub const GPT2_PROMPT_LEN: usize = 512;
+/// Fixed GPT-2 reply length (`R = 512`).
+pub const GPT2_REPLY_LEN: usize = 512;
+/// Fixed GPT-2 active teacher-forced sequence length (`P + R - 1 = 1023`).
+pub const GPT2_ACTIVE_SEQ_LEN: usize = GPT2_PROMPT_LEN + GPT2_REPLY_LEN - 1;
+/// Fixed GPT-2 vocabulary size (`V = 50_257`).
+pub const GPT2_VOCAB_SIZE: usize = 50_257;
+
+/// Statement-level validator checking exact prompt/reply lengths AND that EVERY public token
+/// (all `expected_prompt_len + expected_reply_len` tokens, including the final `reply[R - 1]`
+/// which enters `E15` and never enters `E01`'s `seq_in`) lies strictly in `0..vocab_size`.
+///
+/// Returns the canonical `seq_in = prompt || reply[0..R-1]` vector for `E01`. Must be called
+/// before initializing proof challenges so the prompt/reply boundary can never shift.
 pub fn validate_public_io(
     prompt: &[u32],
     reply: &[u32],
+    expected_prompt_len: usize,
+    expected_reply_len: usize,
     vocab_size: usize,
-) -> Result<(), IopError> {
-    if prompt.is_empty() || reply.is_empty() {
+) -> Result<Vec<u32>, IopError> {
+    if expected_prompt_len == 0 || expected_reply_len == 0 || vocab_size == 0 {
         return Err(IopError::DimensionMismatch(
-            "public prompt and reply must both be non-empty".into(),
+            "expected prompt/reply lengths and vocab_size must be non-zero".into(),
         ));
+    }
+    if prompt.len() != expected_prompt_len || reply.len() != expected_reply_len {
+        return Err(IopError::DimensionMismatch(format!(
+            "public I/O length mismatch: expected ({expected_prompt_len}, {expected_reply_len}), got ({}, {})",
+            prompt.len(),
+            reply.len()
+        )));
     }
     for (pos, &tok) in prompt.iter().chain(reply.iter()).enumerate() {
         if (tok as usize) >= vocab_size {
@@ -291,7 +312,22 @@ pub fn validate_public_io(
             });
         }
     }
-    Ok(())
+    let mut seq_in = Vec::with_capacity(expected_prompt_len + expected_reply_len - 1);
+    seq_in.extend_from_slice(prompt);
+    seq_in.extend_from_slice(&reply[..expected_reply_len - 1]);
+    Ok(seq_in)
+}
+
+/// Fixed GPT-2 (`512 + 512`, `V = 50_257`) statement-level validator returning the canonical
+/// `1,023`-token `seq_in = prompt[0..512] || reply[0..511]` for `E01`.
+pub fn validate_gpt2_public_io(prompt: &[u32], reply: &[u32]) -> Result<Vec<u32>, IopError> {
+    validate_public_io(
+        prompt,
+        reply,
+        GPT2_PROMPT_LEN,
+        GPT2_REPLY_LEN,
+        GPT2_VOCAB_SIZE,
+    )
 }
 
 /// Typed reference to a fixed-prefix subcube of a parent committed matrix (such as `Q[h]`,
@@ -383,6 +419,7 @@ pub struct MatMulProof {
 }
 
 /// Reduced MLE evaluation points returned by `verify_matmul` for PCS opening checks.
+#[must_use = "caller MUST discharge every MatMul oracle evaluation claim against bound PCS commitments"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatMulOracleClaims {
     /// Random row challenge `r_row`.
@@ -555,6 +592,7 @@ pub struct BatchedMatMulProof {
 }
 
 /// Reduced oracle claims returned by `verify_batched_matmul`.
+#[must_use = "caller MUST discharge every batched MatMul oracle evaluation claim against bound PCS commitments"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchedMatMulOracleClaims {
     /// Shared row challenge `r_row`.
@@ -915,6 +953,7 @@ pub struct SparseLookupProof {
 }
 
 /// Reduced oracle claims returned by `verify_sparse_wte_lookup`.
+#[must_use = "caller MUST discharge all 4 sparse lookup evaluation claims against bound PCS commitments"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparseLookupOracleClaims {
     /// Time challenge `r_t`.
@@ -969,12 +1008,50 @@ fn validate_tokens_and_absorb_lookup(
     transcript.absorb_bytes(b"lu_com_nu_v", &commitments.nu_v);
     transcript.absorb_bytes(b"lu_com_e_raw", &commitments.e_raw);
     transcript.absorb_bytes(b"lu_com_nu_tok", &commitments.nu_tok);
+    transcript.absorb_u32_slice(b"lu_seq_in", seq_in);
+    Ok(())
+}
 
-    let mut tok_bytes = Vec::with_capacity(seq_in.len() * 4);
-    for &tok in seq_in {
-        tok_bytes.extend_from_slice(&tok.to_le_bytes());
+fn validate_sparse_lookup_oracles(
+    spec: &SparseLookupSpec,
+    oracles: SparseLookupOracles<'_>,
+) -> Result<(), IopError> {
+    let SparseLookupOracles {
+        w_emb,
+        nu_v,
+        e_raw,
+        nu_tok,
+    } = oracles;
+    if w_emb.real_rows() != spec.vocab_size
+        || w_emb.real_cols() != spec.d_real
+        || w_emb.row_vars() != spec.v_vars
+        || w_emb.col_vars() != spec.d_vars
+    {
+        return Err(IopError::DimensionMismatch("W_emb shape mismatch".into()));
     }
-    transcript.absorb_bytes(b"lu_seq_in", &tok_bytes);
+    if nu_v.num_vars() != spec.v_vars {
+        return Err(IopError::DimensionMismatch("nu_v num_vars mismatch".into()));
+    }
+    for v in spec.vocab_size..(1usize << spec.v_vars) {
+        if !nu_v.evals()[v].is_zero() {
+            return Err(IopError::NonZeroPadding(format!("nu_v[{v}] != 0")));
+        }
+    }
+    if e_raw.real_rows() != spec.active_len
+        || e_raw.real_cols() != spec.d_real
+        || e_raw.row_vars() != spec.t_vars
+        || e_raw.col_vars() != spec.d_vars
+    {
+        return Err(IopError::DimensionMismatch("E_raw shape mismatch".into()));
+    }
+    if nu_tok.num_vars() != spec.t_vars {
+        return Err(IopError::DimensionMismatch("nu_tok num_vars mismatch".into()));
+    }
+    for t in spec.active_len..(1usize << spec.t_vars) {
+        if !nu_tok.evals()[t].is_zero() {
+            return Err(IopError::NonZeroPadding(format!("nu_tok[{t}] != 0")));
+        }
+    }
     Ok(())
 }
 
@@ -1048,7 +1125,8 @@ pub struct SparseLookupOracles<'a> {
 
 /// Proves `E_raw[t, j] == W_emb[seq_in[t], j]` and `nu_tok[t] == nu_v[seq_in[t]]` for all
 /// `t in 0..active_len` (and zero on padded slots `t >= active_len`) in one `v_vars`-round
-/// sparse sumcheck. Absorbs all 4 typed oracle commitments before squeezing `(r_t, r_j)`.
+/// sparse sumcheck. Validates all 4 oracles before mutating the transcript and absorbs all 4
+/// typed oracle commitments before squeezing `(r_t, r_j)`.
 pub fn prove_sparse_wte_lookup(
     spec: &SparseLookupSpec,
     seq_in: &[u32],
@@ -1057,6 +1135,8 @@ pub fn prove_sparse_wte_lookup(
     statement_binding: &[u8],
     transcript: &mut impl Transcript,
 ) -> Result<SparseLookupProof, IopError> {
+    spec.validate()?;
+    validate_sparse_lookup_oracles(spec, oracles)?;
     let SparseLookupOracles {
         w_emb,
         nu_v,
@@ -1064,27 +1144,6 @@ pub fn prove_sparse_wte_lookup(
         nu_tok,
     } = oracles;
     validate_tokens_and_absorb_lookup(spec, seq_in, commitments, statement_binding, transcript)?;
-    if w_emb.real_rows() != spec.vocab_size
-        || w_emb.real_cols() != spec.d_real
-        || w_emb.row_vars() != spec.v_vars
-        || w_emb.col_vars() != spec.d_vars
-    {
-        return Err(IopError::DimensionMismatch("W_emb shape mismatch".into()));
-    }
-    if nu_v.num_vars() != spec.v_vars {
-        return Err(IopError::DimensionMismatch("nu_v num_vars mismatch".into()));
-    }
-    for v in spec.vocab_size..(1usize << spec.v_vars) {
-        if !nu_v.evals()[v].is_zero() {
-            return Err(IopError::NonZeroPadding(format!("nu_v[{v}] != 0")));
-        }
-    }
-    if e_raw.row_vars() != spec.t_vars || e_raw.col_vars() != spec.d_vars {
-        return Err(IopError::DimensionMismatch("e_raw hypercube shape mismatch".into()));
-    }
-    if nu_tok.num_vars() != spec.t_vars {
-        return Err(IopError::DimensionMismatch("nu_tok num_vars mismatch".into()));
-    }
 
     let r_t = squeeze_vec(transcript, b"lu_r_t", spec.t_vars);
     let r_j = squeeze_vec(transcript, b"lu_r_j", spec.d_vars);
@@ -1191,7 +1250,8 @@ pub fn verify_sparse_wte_lookup(
 
 /// Verifies a sparse `wte` lookup proof AND checks all 4 oracle evaluations directly against
 /// `(W_emb, nu_v, E_raw, nu_tok)`, explicitly enforcing `E00`/`E17` logical dimensions and
-/// zero-padding on all four oracles (`W_emb`, `nu_v`, `E_raw`, `nu_tok`).
+/// zero-padding on all four oracles (`W_emb`, `nu_v`, `E_raw`, `nu_tok`) before mutating the
+/// transcript.
 pub fn verify_sparse_wte_lookup_against_oracles(
     spec: &SparseLookupSpec,
     seq_in: &[u32],
@@ -1200,42 +1260,14 @@ pub fn verify_sparse_wte_lookup_against_oracles(
     statement_binding: &[u8],
     transcript: &mut impl Transcript,
 ) -> Result<SparseLookupOracleClaims, IopError> {
+    spec.validate()?;
+    validate_sparse_lookup_oracles(spec, oracles)?;
     let SparseLookupOracles {
         w_emb,
         nu_v,
         e_raw,
         nu_tok,
     } = oracles;
-    if w_emb.real_rows() != spec.vocab_size
-        || w_emb.real_cols() != spec.d_real
-        || w_emb.row_vars() != spec.v_vars
-        || w_emb.col_vars() != spec.d_vars
-    {
-        return Err(IopError::DimensionMismatch("W_emb shape mismatch".into()));
-    }
-    if nu_v.num_vars() != spec.v_vars {
-        return Err(IopError::DimensionMismatch("nu_v num_vars mismatch".into()));
-    }
-    for v in spec.vocab_size..(1usize << spec.v_vars) {
-        if !nu_v.evals()[v].is_zero() {
-            return Err(IopError::NonZeroPadding(format!("nu_v[{v}] != 0")));
-        }
-    }
-    if e_raw.real_rows() != spec.active_len
-        || e_raw.real_cols() != spec.d_real
-        || e_raw.row_vars() != spec.t_vars
-        || e_raw.col_vars() != spec.d_vars
-    {
-        return Err(IopError::DimensionMismatch("E_raw shape mismatch".into()));
-    }
-    if nu_tok.num_vars() != spec.t_vars {
-        return Err(IopError::DimensionMismatch("nu_tok num_vars mismatch".into()));
-    }
-    for t in spec.active_len..(1usize << spec.t_vars) {
-        if !nu_tok.evals()[t].is_zero() {
-            return Err(IopError::NonZeroPadding(format!("nu_tok[{t}] != 0")));
-        }
-    }
     let commitments = SparseLookupCommitments::from_oracles(oracles);
     let claims = verify_sparse_wte_lookup(
         spec,
@@ -1560,94 +1592,95 @@ mod tests {
             Err(IopError::NonZeroPadding(_))
         ));
 
-        // 5) Genuine commitment-only cheating-prover tests against `verify_sparse_wte_lookup`
-        // (bypassing the honest prover's guard by forging g_0 so g_0(0)+g_0(1) == combined_claim,
-        // proving the verifier ITSELF statistically rejects non-zero padding in nu_tok and E_raw!).
-        let forge_lookup_proof = |bad_oracles: SparseLookupOracles<'_>| -> (SparseLookupProof, SparseLookupCommitments) {
-            let bad_com = SparseLookupCommitments::from_oracles(bad_oracles);
-            let mut ft = Blake3Transcript::new(b"e01");
-            validate_tokens_and_absorb_lookup(&spec, &seq_in, &bad_com, b"vk", &mut ft).unwrap();
-            let r_t = squeeze_vec(&mut ft, b"lu_r_t", spec.t_vars);
-            let r_j = squeeze_vec(&mut ft, b"lu_r_j", spec.d_vars);
-            let claimed_e = bad_oracles.e_raw.eval(&r_t, &r_j).unwrap();
-            let claimed_nu = bad_oracles.nu_tok.eval(&r_t).unwrap();
-            ft.absorb_fp3(b"lu_claimed_e", claimed_e);
-            ft.absorb_fp3(b"lu_claimed_nu", claimed_nu);
-            let beta = ft.squeeze_fp3(b"lu_beta");
-            let target_claim = claimed_e + beta * claimed_nu;
+        // 5) Genuine cheating-prover tests for padding violations:
+        // (i) Forger propagates the shift across EVERY round (`g_i = h_i + (claim_i - honest_i)/2`)
+        // so all v_vars round-consistency checks PASS, while holding eval_w_emb/eval_nu_v at their
+        // true values -> `verify_sparse_wte_lookup` MUST fail with EXACT `Err(FinalEvalMismatch)`!
+        let forge_propagated_lookup_proof =
+            |bad_oracles: SparseLookupOracles<'_>| -> (SparseLookupProof, SparseLookupCommitments) {
+                let bad_com = SparseLookupCommitments::from_oracles(bad_oracles);
+                let mut ft = Blake3Transcript::new(b"e01");
+                validate_tokens_and_absorb_lookup(&spec, &seq_in, &bad_com, b"vk", &mut ft).unwrap();
+                let r_t = squeeze_vec(&mut ft, b"lu_r_t", spec.t_vars);
+                let r_j = squeeze_vec(&mut ft, b"lu_r_j", spec.d_vars);
+                let claimed_e = bad_oracles.e_raw.eval(&r_t, &r_j).unwrap();
+                let claimed_nu = bad_oracles.nu_tok.eval(&r_t).unwrap();
+                ft.absorb_fp3(b"lu_claimed_e", claimed_e);
+                ft.absorb_fp3(b"lu_claimed_nu", claimed_nu);
+                let beta = ft.squeeze_fp3(b"lu_beta");
+                let mut cur_claim = claimed_e + beta * claimed_nu;
 
-            // Build honest S and T_comb for the honest (W_emb, nu_v), whose true sum != target_claim.
-            let eq_t = eq_table(&r_t).unwrap();
-            let padded_v = 1usize << spec.v_vars;
-            let mut s_vec = vec![Fp3::ZERO; padded_v];
-            for (t, &tok) in seq_in.iter().enumerate() {
-                s_vec[tok as usize] += eq_t[t];
-            }
-            let mut s_mle = crate::mle::MleFp3::new(s_vec).unwrap();
-            let w_fixed = bad_oracles.w_emb.fix_cols(&r_j).unwrap();
-            let mut t_vec = Vec::with_capacity(padded_v);
-            for (&wv, &nv) in w_fixed.evals().iter().zip(bad_oracles.nu_v.evals().iter()) {
-                t_vec.push(wv + beta.mul_base(nv));
-            }
-            let mut t_mle = crate::mle::MleFp3::new(t_vec).unwrap();
-
-            absorb_sumcheck_header(&mut ft, spec.v_vars, 2, target_claim);
-            let mut round_polys = Vec::with_capacity(spec.v_vars);
-            let mut r_v = Vec::with_capacity(spec.v_vars);
-            for round in 0..spec.v_vars {
-                let se = s_mle.evals();
-                let te = t_mle.evals();
-                let half = se.len() / 2;
-                let (mut y0, mut y1, mut y2) = (Fp3::ZERO, Fp3::ZERO, Fp3::ZERO);
-                for m in 0..half {
-                    let (s0, s1) = (se[2 * m], se[2 * m + 1]);
-                    let (t0, t1) = (te[2 * m], te[2 * m + 1]);
-                    y0 += s0 * t0;
-                    y1 += s1 * t1;
-                    y2 += (s1 + s1 - s0) * (t1 + t1 - t0);
+                let eq_t = eq_table(&r_t).unwrap();
+                let padded_v = 1usize << spec.v_vars;
+                let mut s_vec = vec![Fp3::ZERO; padded_v];
+                for (t, &tok) in seq_in.iter().enumerate() {
+                    s_vec[tok as usize] += eq_t[t];
                 }
-                let mut poly = UnivariatePoly::interpolate_from_consecutive_evals(&[y0, y1, y2]).unwrap();
-                if round == 0 {
-                    // Maliciously shift g_0 constant term so g_0(0) + g_0(1) == target_claim!
-                    let diff = target_claim - (y0 + y1);
+                let mut s_mle = crate::mle::MleFp3::new(s_vec).unwrap();
+                let w_fixed = bad_oracles.w_emb.fix_cols(&r_j).unwrap();
+                let mut t_vec = Vec::with_capacity(padded_v);
+                for (&wv, &nv) in w_fixed.evals().iter().zip(bad_oracles.nu_v.evals().iter()) {
+                    t_vec.push(wv + beta.mul_base(nv));
+                }
+                let mut t_mle = crate::mle::MleFp3::new(t_vec).unwrap();
+
+                absorb_sumcheck_header(&mut ft, spec.v_vars, 2, cur_claim);
+                let mut round_polys = Vec::with_capacity(spec.v_vars);
+                let mut r_v = Vec::with_capacity(spec.v_vars);
+                for _round in 0..spec.v_vars {
+                    let se = s_mle.evals();
+                    let te = t_mle.evals();
+                    let half = se.len() / 2;
+                    let (mut y0, mut y1, mut y2) = (Fp3::ZERO, Fp3::ZERO, Fp3::ZERO);
+                    for m in 0..half {
+                        let (s0, s1) = (se[2 * m], se[2 * m + 1]);
+                        let (t0, t1) = (te[2 * m], te[2 * m + 1]);
+                        y0 += s0 * t0;
+                        y1 += s1 * t1;
+                        y2 += (s1 + s1 - s0) * (t1 + t1 - t0);
+                    }
+                    let mut poly =
+                        UnivariatePoly::interpolate_from_consecutive_evals(&[y0, y1, y2]).unwrap();
+                    // Propagate residual error cleanly in EVERY round so g_i(0) + g_i(1) == cur_claim!
+                    let diff = cur_claim - (y0 + y1);
                     poly.coeffs[0] += diff.mul_base(Fp::INV_TWO);
+                    absorb_round_poly(&mut ft, &poly);
+                    let r = ft.squeeze_fp3(b"sc_r");
+                    cur_claim = poly.eval(r);
+                    s_mle.bind_lsb_in_place(r).unwrap();
+                    t_mle.bind_lsb_in_place(r).unwrap();
+                    round_polys.push(poly);
+                    r_v.push(r);
                 }
-                absorb_round_poly(&mut ft, &poly);
-                let r = ft.squeeze_fp3(b"sc_r");
-                s_mle.bind_lsb_in_place(r).unwrap();
-                t_mle.bind_lsb_in_place(r).unwrap();
-                round_polys.push(poly);
-                r_v.push(r);
-            }
-            let eval_w_emb = w_fixed.eval(&r_v).unwrap();
-            let eval_nu_v = bad_oracles.nu_v.eval(&r_v).unwrap();
-            (
-                SparseLookupProof {
-                    claimed_e,
-                    claimed_nu,
-                    sumcheck: SumcheckProof { round_polys },
-                    eval_w_emb,
-                    eval_nu_v,
-                },
-                bad_com,
-            )
-        };
+                let eval_w_emb = w_fixed.eval(&r_v).unwrap();
+                let eval_nu_v = bad_oracles.nu_v.eval(&r_v).unwrap();
+                (
+                    SparseLookupProof {
+                        claimed_e,
+                        claimed_nu,
+                        sumcheck: SumcheckProof { round_polys },
+                        eval_w_emb,
+                        eval_nu_v,
+                    },
+                    bad_com,
+                )
+            };
 
-        // 5a) Commitment-only verifier rejects forged proof with non-zero nu_tok[active_len]!
+        // 5a) All round checks pass, final S~(r_v) check fails with EXACT FinalEvalMismatch (nu_tok[7] != 0)!
         let mut pad_nu_evals = nu_tok.evals().to_vec();
         pad_nu_evals[active_len] = Fp::ONE;
         let pad_nu_tok = MleFp::new(pad_nu_evals).unwrap();
-        let (forged_pad_nu, com_pad_nu) = forge_lookup_proof(SparseLookupOracles {
+        let (forged_pad_nu, com_pad_nu) = forge_propagated_lookup_proof(SparseLookupOracles {
             nu_tok: &pad_nu_tok,
             ..oracles
         });
         let mut vt_pad_nu = Blake3Transcript::new(b"e01");
-        assert!(
-            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_nu, &com_pad_nu, b"vk", &mut vt_pad_nu)
-                .is_err()
+        assert_eq!(
+            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_nu, &com_pad_nu, b"vk", &mut vt_pad_nu),
+            Err(IopError::FinalEvalMismatch)
         );
 
-        // 5b) Commitment-only verifier rejects forged proof with non-zero E_raw[active_len, 0]!
+        // 5b) All round checks pass, final S~(r_v) check fails with EXACT FinalEvalMismatch (E_raw[7, 0] != 0)!
         let mut pad_e_t = e_raw.mle().evals().to_vec();
         pad_e_t[active_len * (1 << spec.d_vars)] = Fp::ONE;
         let pad_e_t_mat = MatrixFp::from_padded_checked(
@@ -1658,17 +1691,17 @@ mod tests {
             pad_e_t,
         )
         .unwrap();
-        let (forged_pad_et, com_pad_et) = forge_lookup_proof(SparseLookupOracles {
+        let (forged_pad_et, com_pad_et) = forge_propagated_lookup_proof(SparseLookupOracles {
             e_raw: &pad_e_t_mat,
             ..oracles
         });
         let mut vt_pad_et = Blake3Transcript::new(b"e01");
-        assert!(
-            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_et, &com_pad_et, b"vk", &mut vt_pad_et)
-                .is_err()
+        assert_eq!(
+            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_et, &com_pad_et, b"vk", &mut vt_pad_et),
+            Err(IopError::FinalEvalMismatch)
         );
 
-        // 5c) Commitment-only verifier rejects forged proof with non-zero E_raw[0, d_real]!
+        // 5c) All round checks pass, final S~(r_v) check fails with EXACT FinalEvalMismatch (E_raw[0, d_real] != 0)!
         let mut pad_e_j = e_raw.mle().evals().to_vec();
         pad_e_j[d_real] = Fp::ONE;
         let pad_e_j_mat = MatrixFp::from_padded_checked(
@@ -1679,23 +1712,49 @@ mod tests {
             pad_e_j,
         )
         .unwrap();
-        let (forged_pad_ej, com_pad_ej) = forge_lookup_proof(SparseLookupOracles {
+        let (forged_pad_ej, com_pad_ej) = forge_propagated_lookup_proof(SparseLookupOracles {
             e_raw: &pad_e_j_mat,
             ..oracles
         });
         let mut vt_pad_ej = Blake3Transcript::new(b"e01");
-        assert!(
-            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_ej, &com_pad_ej, b"vk", &mut vt_pad_ej)
-                .is_err()
+        assert_eq!(
+            verify_sparse_wte_lookup(&spec, &seq_in, &forged_pad_ej, &com_pad_ej, b"vk", &mut vt_pad_ej),
+            Err(IopError::FinalEvalMismatch)
         );
 
-        // 6) Statement-level validate_public_io catches out-of-range reply[511] even though E01 never sees it.
-        let prompt_ok = vec![1u32; 512];
-        let mut reply_bad = vec![2u32; 512];
-        assert!(validate_public_io(&prompt_ok, &reply_bad, 50_257).is_ok());
-        reply_bad[511] = 50_300;
+        // 5d) Deferred-opening contract test: a bare IOP proof with honest oracles absorbed under
+        // `com_pad_nu` passes `verify_sparse_wte_lookup`, and is caught ONLY when the caller
+        // discharges the returned `#[must_use]` opening obligation against `pad_nu_tok`!
+        let mut pt_def = Blake3Transcript::new(b"e01");
+        let def_proof =
+            prove_sparse_wte_lookup(&spec, &seq_in, oracles, &com_pad_nu, b"vk", &mut pt_def)
+                .unwrap();
+        let mut vt_def = Blake3Transcript::new(b"e01");
+        let def_claims =
+            verify_sparse_wte_lookup(&spec, &seq_in, &def_proof, &com_pad_nu, b"vk", &mut vt_def)
+                .unwrap();
+        assert_ne!(pad_nu_tok.eval(&def_claims.r_t).unwrap(), def_claims.claimed_nu);
+
+        // 6) Statement-level validate_gpt2_public_io enforces fixed 512+512 lengths AND catches
+        // both out-of-range reply[511] AND a 511+513 prompt/reply boundary shift!
+        let prompt_ok: Vec<u32> = (0..512u32).map(|i| (i * 97) % 50_257).collect();
+        let mut reply_ok = vec![2u32; 512];
+        let seq_ok = validate_gpt2_public_io(&prompt_ok, &reply_ok).unwrap();
+        assert_eq!(seq_ok.len(), GPT2_ACTIVE_SEQ_LEN);
+
+        // Boundary shift: 511 prompt + 513 reply -> rejected!
+        let p_star = prompt_ok[..511].to_vec();
+        let mut r_star = vec![prompt_ok[511]];
+        r_star.extend_from_slice(&reply_ok);
+        assert!(matches!(
+            validate_gpt2_public_io(&p_star, &r_star),
+            Err(IopError::DimensionMismatch(_))
+        ));
+
+        // Out-of-range reply[511] -> rejected!
+        reply_ok[511] = 50_300;
         assert_eq!(
-            validate_public_io(&prompt_ok, &reply_bad, 50_257),
+            validate_gpt2_public_io(&prompt_ok, &reply_ok),
             Err(IopError::OutOfRangeToken {
                 pos: 1023,
                 token: 50_300,
