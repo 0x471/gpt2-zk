@@ -1,10 +1,32 @@
-//! Goldilocks finite field, multilinear sumcheck, bit-level traces, and `p3-whir` PCS.
+//! Goldilocks finite field, multilinear extensions, sumcheck, Thaler MatMul, and sparse `wte` lookup.
+
+pub mod field;
+pub mod matmul;
+pub mod mle;
+pub mod sumcheck;
 
 /// Goldilocks prime modulus: `p = 2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
 /// Maximum signed magnitude embeddable strictly inside `(-p/2, p/2)`.
 pub const GOLDILOCKS_HALF: u64 = GOLDILOCKS_MODULUS / 2;
+
+pub use field::{FieldError, Fp, Fp3};
+pub use matmul::{
+    BatchedMatMulCommitments, BatchedMatMulOracleClaims, BatchedMatMulProof, MatMulCommitments,
+    MatMulOracleClaims, MatMulProof, MatMulSpec, SparseLookupCommitments, SparseLookupOracleClaims,
+    SparseLookupOracles, SparseLookupProof, SparseLookupSpec, SubcubeRef, build_wte_lookup_outputs,
+    matmul_fp, prove_batched_matmul, prove_matmul, prove_sparse_wte_lookup, validate_public_io,
+    verify_batched_matmul, verify_batched_matmul_against_matrices, verify_matmul,
+    verify_matmul_against_matrices, verify_sparse_wte_lookup,
+    verify_sparse_wte_lookup_against_oracles,
+};
+pub use mle::{IopError, MAX_MLE_VARS, MatrixFp, MleFp, MleFp3, eq_eval, eq_eval_point_index, eq_table};
+pub use sumcheck::{
+    Blake3Transcript, GeneralSumcheckOutput, MAX_SUMCHECK_DEGREE, ProductSumcheckOutput,
+    SumcheckProof, SumcheckVerification, Transcript, UnivariatePoly, prove_sumcheck_general,
+    prove_sumcheck_product, verify_sumcheck,
+};
 
 #[cfg(test)]
 mod tests {

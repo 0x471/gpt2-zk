@@ -28,8 +28,8 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 
 - M0 (done): workspace scaffold, locked arithmetic spec, overflow tests, and cross-review harness (`gate0`).
 - M1 (done): pure-Rust `safetensors` loader, bit-exact `BFP24 + BF16` GPT-2 engine with pure-integer piecewise polynomials, 512+512 bit-exact KV-cache vs teacher-forced verification, PyTorch FP32/BF16 oracle check (97.92% teacher-forced top-1 agreement, matching stock `torch.bfloat16`), and `gate1` audit fixes.
-- M2 (next): Goldilocks / `Fp3`, MLEs, and Thaler MatMul sumcheck (`gate2`).
-- M3: bit-packed traces, degree-3 piecewise polynomials, LayerNorm, and tie-broken `argmax` (`gate3`).
+- M2 (done): Goldilocks `Fp` and cubic trinomial `Fp3` (`X^3 - X - 1`), LSB-first MLEs, `BLAKE3` Fiat-Shamir transcript with unbiased rejection sampling, general sumcheck, Thaler MatMul (standard + transposed), 12-head batched MatMul, 16-round sparse `wte` lookup reusing tied `W_emb`, pure-Python oracle parity, and full-scale GPT-2 layer checks (`gate2`).
+- M3 (next): bit-packed traces, degree-3 piecewise polynomials, LayerNorm, and tie-broken `argmax` (`gate3`).
 - M4: `p3-whir` (`BLAKE3`) commitments and labeled Fiat-Shamir transcript (`gate4`).
 - M5: full 12-layer GPT-2 CPU prover + standalone `verifier-cli` + red-team edge tests covering `E00`-`E17` (`gate5`).
 - M6: `HidingWhirPcs` + masked sumcheck ZK blinding, simulator test, and `soundness_calc.py` (`gate6`).
@@ -40,7 +40,8 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
-python3 scripts/cross_review.py gate1 --dry-run
+python3 oracles/m2_sumcheck_oracle.py
+python3 scripts/cross_review.py gate2 --dry-run
 ```
 
 ## License
