@@ -18,6 +18,7 @@ On the crypto side, I'm keeping the protocol down to 2 primitives:
 
 - `docs/spec.md` has the exact `BFP24` / `BF16` arithmetic rules, Goldilocks overflow bounds, GPT-2 tensor quirks, and the binding edge registry (`E00`-`E17`).
 - `docs/statement.md` lays out what the verifier guarantees, what is still unimplemented, and what stays visible.
+- `docs/experiments.md` tracks post-baseline research experiments (Hadamard outlier rotation, microscaling BFP, 31-bit CRT Ozaki-II, and sampled hardware-aligned emulation) scheduled after M5-M7.
 - `crates/gpt2-model` holds the bit-exact `BFP24 + BF16` GPT-2 model, `safetensors` loader, and witness extractor.
 - `crates/field-iop` holds Goldilocks / `Fp3`, masked sumcheck, bit-level traces, and `p3-whir`.
 - `crates/prover-cli` runs `commit`, `prove`, `perturb`, and `score`.
